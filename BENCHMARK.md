@@ -35,6 +35,4 @@ The generator schedules 105 signed requests per second, each carrying ten events
 
 ## Comparison with other bridges
 
-These runs measure sustained processing at a fixed offered load. Peak capacity and an internet-wide speed ranking would require additional measurements. Ruwa publishes measurements of its HTTP health endpoint and of messages sent through WhatsApp. Those operations have different completion points from a signed webhook committed to PostgreSQL. [Ruwa benchmark and methodology](https://github.com/oqva-digital/ruwa/blob/8f4ae8701adaa65039c72644f63cbd820a298017/README.md)
-
-Contributions comparing bridges should use the same payloads, CPU allocation, durability guarantees and timing boundaries. Include the exact releases, runnable commands, raw results and error counts. See [Contributing](CONTRIBUTING.md).
+See the [head-to-head benchmark](benchmarks/head-to-head/README.md) for the same-machine comparison with Ruwa and Waxum, including acknowledgment latency, verified processing counts, and instructions to reproduce it.

@@ -1,0 +1,86 @@
+# Cloud API webhook comparison
+
+## Workload and setup
+
+Each candidate receives the same shape of signed Meta Cloud API payload over local HTTP. A request contains ten distinct `/help` text events from a pool of 1,000 synthetic senders. The generator schedules a fixed rate and allows 32 concurrent requests. Requests use new message IDs across runs. One untimed probe checks that each instance rejects an invalid signature and actually processes a correctly signed message. There is no live WhatsApp traffic or account data.
+
+The test ran on an AMD Ryzen 9 7900X Linux host. The load generator, each bridge, PostgreSQL and the Waxum callback receiver share logical CPUs 0–3. Requests go to one product at a time. The runner stops Fast WhatsApp Bridge after its first overload trial to prevent its queue from competing with the other products, then resets its synthetic data before its second 1,000 events/s run. The products use independent databases on PostgreSQL 16.13 with `fsync`, `full_page_writes` and `synchronous_commit` enabled. The generator runs on Node.js 22.23.4.
+
+| Candidate | Work exercised | How we verified processing |
+| --- | --- | --- |
+| Fast WhatsApp Bridge [`9cc7328`](https://github.com/AtuLxCE/fast-whatsapp-bridge/tree/9cc73284600f4ed17f9f033ba1fcf84cef41cd49), release build | Verifies the signature and commits an inbound job before responding. A worker routes the command and queues a simulated reply. | Count of completed inbound jobs in PostgreSQL for that run |
+| [Ruwa v0.4.0](https://github.com/oqva-digital/ruwa/releases/tag/v0.4.0), published Linux binary | Verifies the signature, normalizes incoming events and writes inbound messages to PostgreSQL. | Count of stored message IDs in PostgreSQL for that run |
+| [Waxum v0.20.0](https://github.com/imtaqin/waxum/releases/tag/v0.20.0), published Linux binary | Verifies the signature, normalizes incoming events and schedules delivery to a local callback in a background task. The receive path does not durably store each message before responding. | Count of unique message IDs received by an HTTP callback on the Docker network |
+
+These are HTTP acknowledgment measurements. The callback receiver confirms Waxum delivered the data, and database checks confirm that Fast WhatsApp Bridge and Ruwa processed the data. None of those verification steps changes what each service must do before acknowledging a webhook. For the receive path and error handling, see [Ruwa's receiver](https://github.com/oqva-digital/ruwa/blob/1b1d102c8770126bf41ff6fb07b615b785a8d0b3/src/api.rs#L3647) and [Waxum's receiver](https://github.com/imtaqin/waxum/blob/b0d92fabf1cf64119609478d4765da452cd7b4a9/src/api/cloud/connection/handlers.rs#L208).
+
+We reviewed Evolution API 2.3.8 as a candidate. Its Cloud API POST handler does not check Meta's signature, so we excluded it from this signed ingress workload. [Evolution API receiver](https://github.com/evolution-foundation/evolution-api/blob/182c255ae351ff31043d7d6b872799b809338c42/src/api/integrations/channel/meta/meta.router.ts)
+
+## Why Waxum acknowledges quickly
+
+Waxum's Meta receiver verifies the signature, normalizes each event and hands it to its fan-out code. That code spawns a task per enabled callback and lets delivery and retries happen after acknowledgment. This keeps database persistence and callback round trips out of the inbound acknowledgment path. [Cloud receiver](https://github.com/imtaqin/waxum/blob/b0d92fabf1cf64119609478d4765da452cd7b4a9/src/api/cloud/connection/handlers.rs#L208) · [Webhook fan-out and retry implementation](https://github.com/imtaqin/waxum/blob/b0d92fabf1cf64119609478d4765da452cd7b4a9/src/state.rs#L1469)
+
+The trade-off is crash recovery. A pending callback task and its retry state live in the process. If the process stops after acknowledging an event and before delivering it or recording a dead letter, the callback can be lost. Concurrent tasks can also complete out of order. The Cloud callback path does have retries and a dead-letter table for failures it reaches while running. The benchmark receiver stayed healthy, so the results measure normal operation. [Webhook fan-out and retry implementation](https://github.com/imtaqin/waxum/blob/b0d92fabf1cf64119609478d4765da452cd7b4a9/src/state.rs#L1469)
+
+Fast WhatsApp Bridge commits inbound work first. The optimized build batches webhook inserts and indexes one pending job per sender lane. Workers route a locked job, update business state and enqueue the next action in the same transaction. The startup migration locks writes to the jobs table while backfilling the lane index from pending jobs. Backfill time depends on the size of the queue.
+
+## Reading the results
+
+- **Acknowledgment p95** measures HTTP round trip time from request dispatch through reading the response. It includes the application's work before acknowledgment.
+- **Scheduled to acknowledgment p95** starts from the intended dispatch time. It shows backlog in the generator when all 32 connections are occupied. Timer granularity can move an individual dispatch by roughly 1 ms at light load.
+- **Acknowledged events/s** divides the number of events in successful responses by elapsed time through the final acknowledgment. Rates can land slightly above the target because the first batch is dispatched immediately.
+- **Verified events** counts the rows or callback IDs observed, with the probe excluded. For full acknowledgment runs, the generator gives a late verification up to 10 seconds to finish. Elapsed time through the verification check appears in the raw data. HTTP status and transport error counts are also recorded.
+
+The sweep measures the workloads and rates shown in the results. Establishing a maximum throughput or a ranking of all WhatsApp bridges would take additional runs and comparable guarantees. The earlier [single bridge benchmark](../../BENCHMARK.md) records a separate experiment.
+
+## Results
+
+| Bridge | Offered events/s | Offered duration | Time through last ack | Acknowledged events/s | Request errors | Ack p95 | Scheduled to ack p95 | Verified events |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fast WhatsApp Bridge | 1,000 | 15 s | 14.991 s | 1,001 | 0 | 4.66 ms | 4.47 ms | 15,000/15,000 |
+| Ruwa v0.4.0 | 1,000 | 15 s | 15.004 s | 1,000 | 0 | 17.59 ms | 17.38 ms | 15,000/15,000 |
+| Waxum v0.20.0 | 1,000 | 15 s | 14.991 s | 1,001 | 0 | 1.26 ms | 1.33 ms | 15,000/15,000 |
+| Waxum v0.20.0 | 2,500 | 8 s | 7.997 s | 2,501 | 0 | 1.01 ms | 1.44 ms | 20,000/20,000 |
+| Fast WhatsApp Bridge | 2,500 | 8 s | 8.015 s | 2,495 | 0 | 25.22 ms | 24.92 ms | 5,523/20,000 |
+| Ruwa v0.4.0 | 2,500 | 8 s | 8.754 s | 2,285 | 0 | 230.69 ms | 761.95 ms | 20,000/20,000 |
+| Waxum v0.20.0 | 5,000 | 8 s | 7.997 s | 5,002 | 0 | 0.94 ms | 1.21 ms | 40,000/40,000 |
+| Ruwa v0.4.0 | 5,000 | 8 s | 17.468 s | 2,290 | 0 | 232.09 ms | 9,023.67 ms | 40,000/40,000 |
+| Waxum v0.20.0 | 1,000 | 15 s | 14.991 s | 1,001 | 0 | 1.14 ms | 1.42 ms | 15,000/15,000 |
+| Ruwa v0.4.0 | 1,000 | 15 s | 15.004 s | 1,000 | 0 | 16.08 ms | 16.02 ms | 15,000/15,000 |
+| Fast WhatsApp Bridge | 1,000 | 15 s | 14.992 s | 1,001 | 0 | 5.81 ms | 5.49 ms | 15,000/15,000 |
+| Fast WhatsApp Bridge | 5,000 | 8 s | 8.025 s | 4,985 | 0 | 39.62 ms | 39.31 ms | 1,860/40,000 |
+
+The 1,000 events/s runs verified every event. Acknowledgment p95 ranged from 4.66–5.81 ms for Fast WhatsApp Bridge, 16.08–17.59 ms for Ruwa, and 1.14–1.26 ms for Waxum. At higher offered rates, Fast WhatsApp Bridge built a routing backlog. At 5,000 offered events/s it acknowledged 40,000 events and routed 1,860 by the verification cutoff. Ruwa caught up after the sender fell behind schedule, while Waxum delivered all callbacks within the offered window at the highest tested rate.
+
+[Download the raw result log](results.ndjson) for UTC start times, response counts and confirmation times.
+
+## Optimized bridge
+
+The [optimized build](https://github.com/AtuLxCE/fast-whatsapp-bridge/tree/be53c3c8ecdaae036c24d4affcc3610d4291f623) was tested on the same host, CPU allocation, PostgreSQL version and load generator. It still commits incoming events before responding. The bridge now batches identity lookup and insertion where the aliases already match, indexes each lane's first pending job and uses one transaction for routing. The baseline and optimized overload trials use the same eight-second load shape and verification cutoff.
+
+| Offered events/s | Ack p95 before | Ack p95 after | Routed by cutoff before | Routed by cutoff after |
+| --- | ---: | ---: | ---: | ---: |
+| 2,500 | 25.22 ms | 9.84 ms | 5,523/20,000 | 16,235/20,000 |
+| 5,000 | 39.62 ms | 13.95 ms | 1,860/40,000 | 23,985/40,000 |
+
+At 1,000 events/s the optimized build routed all 15,000 events in both runs and acknowledgment p95 was 3.06–7.37 ms, versus 4.66–5.81 ms in the baseline. The low-load latency ranges overlap. The overload tests showed a larger improvement and still left work queued at the cutoff. [Raw optimized results](optimized.ndjson)
+
+## Reproduce
+
+Use Linux x86-64 with logical CPUs 0–3 available, Docker, the GitHub CLI, and Node.js 22. Ports 8127–8131 must be free. The script downloads and checksums both upstream assets, builds the bridge and callback image, and creates a disposable Compose project. It publishes the benchmark ports on loopback.
+
+```sh
+npm ci
+bash benchmarks/head-to-head/run.sh > head-to-head.ndjson
+```
+
+To check the setup with 200 events per candidate, pass `--smoke`. To repeat the four optimized runs for the current checkout without running the other products, pass `--bridge-only`.
+
+The full runner builds the current checkout by default. To repeat the historical three-way baseline, build the original bridge image separately and pass it in:
+
+```sh
+baseline_dir=$(mktemp -d)
+git archive 9cc73284600f4ed17f9f033ba1fcf84cef41cd49 | tar -x -C "$baseline_dir"
+docker build -t local/whatsapp-bridge-baseline "$baseline_dir"
+BENCH_BRIDGE_IMAGE=local/whatsapp-bridge-baseline bash benchmarks/head-to-head/run.sh > baseline.ndjson
+```
