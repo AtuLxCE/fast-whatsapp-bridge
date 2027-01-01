@@ -13,10 +13,7 @@ use bridge_whatsapp::Event;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    collections::{HashMap, HashSet},
-    time::Instant,
-};
+use std::{collections::HashSet, time::Instant};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -137,21 +134,121 @@ async fn ingest(app: &App, body: &[u8]) -> Result<()> {
     if events.is_empty() {
         return Ok(());
     }
+    // A committed append is the acknowledgment boundary. The worker promotes
+    // signed, normalized events into the per-sender queues after this request.
+    sqlx::query("INSERT INTO webhook_inbox(channel,events) VALUES($1,$2)")
+        .bind(&app.channel)
+        .bind(sqlx::types::Json(events))
+        .execute(&app.ingress_db)
+        .await?;
+    app.wake.ingress.notify_one();
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct AcceptedBatch {
+    id: i64,
+    accepted_at: chrono::DateTime<Utc>,
+    events: sqlx::types::Json<Vec<Event>>,
+}
+
+pub async fn promote_webhooks(app: &App) -> anyhow::Result<bool> {
     let mut tx = app.db.begin().await?;
+    let owns_channel: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('webhook-inbox:' || $1,0))",
+    )
+    .bind(&app.channel)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !owns_channel {
+        return Ok(false);
+    }
+    let batches: Vec<AcceptedBatch> = sqlx::query_as(
+        "SELECT id,accepted_at,events FROM webhook_inbox
+        WHERE channel=$1 ORDER BY id LIMIT 16",
+    )
+    .bind(&app.channel)
+    .fetch_all(&mut *tx)
+    .await?;
+    if batches.is_empty() {
+        return Ok(false);
+    }
+
+    let mut ids = Vec::with_capacity(batches.len());
+    let mut events = Vec::new();
+    for batch in batches {
+        ids.push(batch.id);
+        events.extend(
+            batch
+                .events
+                .0
+                .into_iter()
+                .map(|event| (event, batch.accepted_at)),
+        );
+    }
+    let mut inbound = 0;
+    let mut statuses = 0;
+    let entries: Vec<_> = events
+        .iter()
+        .map(|(event, accepted_at)| match event {
+            Event::Message(m) => {
+                inbound += 1;
+                json!({"kind":"inbound", "phone":m.phone, "bsuid":m.bsuid,
+                "dedupe":format!("in:{}:{}",app.channel,m.provider_id), "payload":m,
+                "accepted_at":accepted_at})
+            }
+            Event::Status(s) => {
+                statuses += 1;
+                let lane = format!("{}:{}", app.channel, s.provider_id);
+                json!({"kind":"status", "lane":lane, "dedupe":format!("status:{lane}:{}",s.status),
+                "payload":s,"accepted_at":accepted_at})
+            }
+        })
+        .collect();
+    let persisted: bool = sqlx::query_scalar("SELECT enqueue_known_webhook($1,$2)")
+        .bind(&app.channel)
+        .bind(sqlx::types::Json(entries))
+        .fetch_one(&mut *tx)
+        .await?;
+    if !persisted {
+        persist_with_identity_resolution(&mut tx, &app.channel, events).await?;
+    }
+    sqlx::query("DELETE FROM webhook_inbox WHERE id=ANY($1)")
+        .bind(ids)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    if inbound > 1 {
+        app.wake.inbound.notify_waiters();
+    } else if inbound == 1 {
+        app.wake.inbound.notify_one();
+    }
+    if statuses > 0 {
+        app.wake.status.notify_one();
+    }
+    Ok(true)
+}
+
+async fn persist_with_identity_resolution(
+    tx: &mut sqlx::PgConnection,
+    channel: &str,
+    events: Vec<(Event, chrono::DateTime<Utc>)>,
+) -> anyhow::Result<()> {
     let keys = events
         .iter()
-        .flat_map(|event| match event {
+        .flat_map(|event| match &event.0 {
             Event::Message(m) => {
-                store::identity_keys(&app.channel, m.phone.as_deref(), m.bsuid.as_deref())
+                store::identity_keys(channel, m.phone.as_deref(), m.bsuid.as_deref())
             }
             Event::Status(_) => Vec::new(),
         })
         .collect();
-    store::lock_identities(&mut tx, keys).await?;
+    store::lock_identities(tx, keys).await?;
     let message_keys: Vec<_> = events
         .iter()
-        .filter_map(|event| match event {
-            Event::Message(message) => Some(format!("in:{}:{}", app.channel, message.provider_id)),
+        .filter_map(|event| match &event.0 {
+            Event::Message(message) => Some(format!("in:{}:{}", channel, message.provider_id)),
             Event::Status(_) => None,
         })
         .collect();
@@ -165,96 +262,41 @@ async fn ingest(app: &App, body: &[u8]) -> Result<()> {
             .into_iter()
             .collect()
     };
-    let mut phones = Vec::new();
-    let mut bsuids = Vec::new();
-    for event in &events {
-        if let Event::Message(message) = event {
-            phones.extend(message.phone.as_deref());
-            bsuids.extend(message.bsuid.as_deref());
-        }
-    }
-    let identities: Vec<(Uuid, Option<String>, Option<String>)> = if phones.is_empty()
-        && bsuids.is_empty()
-    {
-        Vec::new()
-    } else {
-        sqlx::query_as("SELECT id, phone, bsuid FROM identities WHERE channel=$1 AND (phone=ANY($2) OR bsuid=ANY($3))")
-            .bind(&app.channel).bind(&phones).bind(&bsuids).fetch_all(&mut *tx).await?
-    };
-    let by_phone: HashMap<_, _> = identities
-        .iter()
-        .filter_map(|(id, phone, _)| Some((phone.as_deref()?, *id)))
-        .collect();
-    let by_bsuid: HashMap<_, _> = identities
-        .iter()
-        .filter_map(|(id, _, bsuid)| Some((bsuid.as_deref()?, *id)))
-        .collect();
-    let known = |message: &bridge_whatsapp::Inbound| match (
-        message.bsuid.as_deref(),
-        message.phone.as_deref(),
-    ) {
-        (Some(bsuid), _) => by_bsuid.get(bsuid).copied(),
-        (None, Some(phone)) => by_phone.get(phone).copied(),
-        _ => None,
-    };
-    // If any alias needs an update, resolve the whole batch in event order. A
-    // phone can be reassigned while processing a conflicting business-scoped ID.
-    let read_only_aliases = events.iter().all(|event| match event {
-        Event::Message(message) => known(message).is_some(),
-        Event::Status(_) => true,
-    });
     let mut jobs = Vec::with_capacity(events.len());
-    let mut inbound = 0;
-    let mut statuses = 0;
-    for event in events {
+    for (event, accepted_at) in events {
         match event {
             Event::Message(m) => {
-                let dedupe = format!("in:{}:{}", app.channel, m.provider_id);
+                let dedupe = format!("in:{}:{}", channel, m.provider_id);
                 if !seen.insert(dedupe.clone()) {
                     continue;
                 }
-                let identity = if read_only_aliases {
-                    known(&m).expect("batch aliases were checked")
-                } else {
-                    store::resolve_identity(
-                        &mut tx,
-                        &app.channel,
-                        m.phone.as_deref(),
-                        m.bsuid.as_deref(),
-                    )
-                    .await?
-                };
-                inbound += 1;
+                let identity = store::resolve_identity(
+                    &mut *tx,
+                    channel,
+                    m.phone.as_deref(),
+                    m.bsuid.as_deref(),
+                )
+                .await?;
                 jobs.push(json!({"kind":"inbound","lane":identity,"dedupe":dedupe,
-                    "payload":{"identity":identity,"message":m}}));
+                    "payload":{"identity":identity,"message":m},"accepted_at":accepted_at}));
             }
             Event::Status(s) => {
-                statuses += 1;
-                let lane = format!("{}:{}", app.channel, s.provider_id);
+                let lane = format!("{}:{}", channel, s.provider_id);
                 let dedupe = format!("status:{lane}:{}", s.status);
-                jobs.push(json!({"kind":"status","lane":lane,"dedupe":dedupe,"payload":s}));
+                jobs.push(json!({"kind":"status","lane":lane,"dedupe":dedupe,"payload":s,"accepted_at":accepted_at}));
             }
         }
     }
     if !jobs.is_empty() {
         sqlx::query(
-            "INSERT INTO jobs(kind,lane,dedupe,payload)
-            SELECT value->>'kind',value->>'lane',value->>'dedupe',value->'payload'
+            "INSERT INTO jobs(kind,lane,dedupe,payload,accepted_at)
+            SELECT value->>'kind',value->>'lane',value->>'dedupe',value->'payload',(value->>'accepted_at')::timestamptz
             FROM jsonb_array_elements($1) WITH ORDINALITY AS batch(value, position)
             ORDER BY position ON CONFLICT(dedupe) DO NOTHING",
         )
         .bind(sqlx::types::Json(jobs))
         .execute(&mut *tx)
         .await?;
-    }
-    tx.commit().await?;
-    if inbound > 1 {
-        app.wake.inbound.notify_waiters();
-    } else if inbound == 1 {
-        app.wake.inbound.notify_one();
-    }
-    if statuses > 0 {
-        app.wake.status.notify_one();
     }
     Ok(())
 }
@@ -512,9 +554,13 @@ async fn ready(State(app): State<App>) -> Result<StatusCode> {
 }
 
 async fn metrics(State(app): State<App>) -> Result<impl IntoResponse> {
-    let counts: Vec<(String,String,i64)> = sqlx::query_as(
-        "SELECT kind,state,count(*) FROM jobs WHERE state IN ('pending','dead') GROUP BY kind,state")
-        .fetch_all(&app.db).await?;
+    let counts: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT kind,state,count(*) FROM jobs WHERE state IN ('pending','dead') GROUP BY kind,state
+         UNION ALL SELECT 'ingress','pending',count(*) FROM webhook_inbox WHERE channel=$1",
+    )
+    .bind(&app.channel)
+    .fetch_all(&app.db)
+    .await?;
     let mut body = app.metrics.ack.render("bridge_webhook_ack_seconds");
     body.push_str(&app.metrics.routing.render("bridge_routing_seconds"));
     body.push_str("# TYPE bridge_queue_jobs gauge\n");

@@ -27,6 +27,7 @@ impl std::ops::Deref for App {
 
 struct Runtime {
     db: bridge_store::Db,
+    ingress_db: bridge_store::Db,
     client: reqwest::Client,
     provider: Provider,
     channel: String,
@@ -42,6 +43,7 @@ struct Runtime {
 
 #[derive(Default)]
 struct Wakeups {
+    ingress: Notify,
     inbound: Notify,
     callback: Notify,
     send: Notify,
@@ -51,6 +53,7 @@ struct Wakeups {
 impl Wakeups {
     fn for_kind(&self, kind: &str) -> &Notify {
         match kind {
+            "ingress" => &self.ingress,
             "inbound" => &self.inbound,
             "callback" => &self.callback,
             "send" => &self.send,
@@ -238,8 +241,14 @@ async fn main() -> anyhow::Result<()> {
         fits(&support, 250) && rate_limit > 0,
         "invalid support contact or request limit"
     );
+    let ingress_db = bridge_store::connect(
+        &required("DATABASE_URL")?,
+        setting("DB_INGRESS_CONNECTIONS", "4").parse()?,
+    )
+    .await?;
     let app = App(Arc::new(Runtime {
         db: database,
+        ingress_db,
         client,
         provider,
         channel,

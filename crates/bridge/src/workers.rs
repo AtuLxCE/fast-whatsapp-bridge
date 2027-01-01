@@ -1,4 +1,4 @@
-use crate::{App, routing};
+use crate::{App, api, routing};
 use bridge_core::{Outgoing, sign};
 use bridge_store::{self as store, Job};
 use bridge_whatsapp::{Provider, SendResult, Status};
@@ -10,7 +10,13 @@ use uuid::Uuid;
 
 pub fn start(app: &App, stop: watch::Receiver<bool>) -> Vec<JoinHandle<()>> {
     let mut tasks = Vec::new();
-    for (kind, count) in [("inbound", 8), ("callback", 8), ("send", 8), ("status", 2)] {
+    for (kind, count) in [
+        ("ingress", 1),
+        ("inbound", 8),
+        ("callback", 8),
+        ("send", 8),
+        ("status", 2),
+    ] {
         for _ in 0..count {
             tasks.push(tokio::spawn(run(app.clone(), kind, stop.clone())));
         }
@@ -78,6 +84,9 @@ async fn run(app: App, kind: &'static str, mut stop: watch::Receiver<bool>) {
 }
 
 async fn process_one(app: &App, kind: &str) -> anyhow::Result<bool> {
+    if kind == "ingress" {
+        return api::promote_webhooks(app).await;
+    }
     if kind == "inbound" {
         return routing::route_next(app).await;
     }

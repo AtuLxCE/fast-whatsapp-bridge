@@ -20,6 +20,7 @@ pub struct Status {
     pub status: String,
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum Event {
     Message(Inbound),
     Status(Status),

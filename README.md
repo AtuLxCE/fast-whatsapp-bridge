@@ -73,9 +73,9 @@ The bridge sends replies within the 24-hour service window and rejects a queued 
 
 ## Operate and verify
 
-Inbound webhooks commit before acknowledgment. PostgreSQL keeps ordered jobs per sender or application conversation. Multiple bridge processes may share the same database and channel configuration. Callback delivery is at least once with automatic backoff, a dead-letter state, and a limit of two in-flight callbacks per application. Unrelated applications continue working during a callback outage. A send with an ambiguous provider outcome becomes `unknown` and is not retried automatically. A later correlated Meta status can resolve it. Check WhatsApp delivery before issuing a replacement.
+Inbound webhooks are acknowledged after a PostgreSQL inbox append commits. A worker promotes batches from that inbox into ordered sender queues. Multiple bridge processes can share the database and channel. The database permits one promoter at a time per channel. The webhook pool uses up to four connections by default, in addition to the 24 used by the main pool. Configure them with `DB_INGRESS_CONNECTIONS` and `DB_CONNECTIONS`. Callback delivery is at least once with automatic backoff, a dead-letter state, and a limit of two in-flight callbacks per application. Unrelated applications continue working during a callback outage. A send with an ambiguous provider outcome becomes `unknown` and is not retried automatically. A later correlated Meta status can resolve it. Check WhatsApp delivery before issuing a replacement.
 
-Monitor `bridge_queue_jobs` for backlog and dead letters. A PostgreSQL operator can inspect aggregate failures without exposing payloads:
+Monitor `bridge_queue_jobs` for backlog and dead letters. The `ingress` series counts accepted webhook batches waiting for promotion. Let this count reach zero before rolling back to a release that cannot read the inbox. The outbound lane migration locks job writes while backfilling the first pending job for each lane. A PostgreSQL operator can inspect aggregate failures without exposing payloads:
 
 ```sql
 SELECT kind, last_error, count(*) FROM jobs WHERE state = 'dead'

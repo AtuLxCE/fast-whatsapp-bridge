@@ -14,6 +14,7 @@ cleanup() {
     kill "$ruwa_pid" 2>/dev/null || true
     wait "$ruwa_pid" 2>/dev/null || true
   fi
+  docker unpause "$project-waxum" "$project-sink" >/dev/null 2>&1 || true
   docker rm -f "$project-waxum" "$project-sink" >/dev/null 2>&1 || true
   "${compose[@]}" down --volumes >&2 || true
   rm -rf -- "$temp_dir"
@@ -47,6 +48,10 @@ reset_bridge() {
   # This database belongs to the disposable benchmark Compose project.
   "${compose[@]}" exec -T db psql -U bridge -d bridge -v ON_ERROR_STOP=1 \
     -c "TRUNCATE TABLE jobs, identities CASCADE" >&2
+  "${compose[@]}" exec -T db psql -U bridge -d bridge -v ON_ERROR_STOP=1 >&2 <<'SQL'
+SELECT 'TRUNCATE TABLE webhook_inbox' WHERE to_regclass('webhook_inbox') IS NOT NULL
+\gexec
+SQL
   "${compose[@]}" start bridge >&2
   await_http http://127.0.0.1:8127/ready
 }
@@ -108,6 +113,18 @@ await_http http://127.0.0.1:8131/counts
 
 if [[ "${1:-}" == "--smoke" ]]; then
   for target in bridge ruwa waxum; do run_case "$target" 100 2; done
+  exit
+fi
+
+if [[ "${1:-}" == "--waxum" ]]; then
+  for rate in 1000 5000 10000 15000; do
+    reset_bridge
+    docker pause "$project-waxum" "$project-sink" >&2
+    run_case bridge "$rate" 8
+    "${compose[@]}" stop bridge >&2
+    docker unpause "$project-waxum" "$project-sink" >&2
+    run_case waxum "$rate" 8
+  done
   exit
 fi
 

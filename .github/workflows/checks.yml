@@ -17,4 +17,4 @@ jobs:
           cache: npm
       - run: npm ci && npm run build
       - run: docker compose up -d --build
-      - run: npm run test:e2e
+      - run: npm run test:e2e -- --restart

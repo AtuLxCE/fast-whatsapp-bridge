@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { randomInt, randomUUID, createHmac } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { BridgeClient, BridgeError, verifyWebhook } from "../dist/sdk/src/index.js";
-import { base, envelope, inbound, postMeta, transcript, until } from "./simulator.mjs";
+import { base, channel, envelope, inbound, postMeta, transcript, until } from "./simulator.mjs";
 
 const inventory = new BridgeClient(base, process.env.INVENTORY_API_KEY ?? "local-inventory-api-key-change-me");
 const travel = new BridgeClient(base, process.env.TRAVEL_API_KEY ?? "local-travel-api-key-change-me");
@@ -75,8 +76,13 @@ const clickEvent = inbound({ ...a, choice });
 await send(clickEvent, clickEvent);
 await waitFor(a, "Remaining stock: 115");
 await click(a, prompt, "Confirm", "no longer active");
-await say(a, "stock coffee", "115 units");
-await say(b, "stock coffee", "120 units");
+const beforeBatch = await Promise.all([a, b].map(async identity =>
+  new Set((await transcript(identity)).map(row => row.id))));
+await send(inbound({ ...a, text: "stock coffee" }), inbound({ ...b, text: "stock coffee" }));
+await Promise.all([
+  waitFor(a, "115 units", beforeBatch[0]),
+  waitFor(b, "120 units", beforeBatch[1]),
+]);
 
 const shared = await travel.invite(tt, "traveler-a", a.phone);
 await say(a, joinText(shared), "Workspace linked");
@@ -109,8 +115,11 @@ await travel.approve(pending.invitation_id,code);
 await waitFor(hidden,"Workspace linked");
 await say(hidden,"itinerary KTM-102","Kathmandu Tour");
 
-const close = await say(a, "/logout", "Signed out");
-await say(a, "stock coffee", "choose a workspace");
+const beforeLogout = new Set((await transcript(a)).map(row => row.id));
+await send(inbound({ ...a, text: "/logout" }), inbound({ ...a, text: "stock coffee" }));
+const close = await waitFor(a, "Signed out", beforeLogout);
+await waitFor(a, "choose a workspace", beforeLogout);
+assert.ok(!(await transcript(a)).some(row => !beforeLogout.has(row.id) && row.body.text.includes("115 units")));
 const back = await say(a, "/switch", row => row.body.type === "list" && row.body.button === "Workspaces");
 await click(a, back, "Coffee Shop", "Active workspace: Coffee Shop");
 await rejectsStatus(() => travel.revoke(membership),404);
@@ -154,6 +163,33 @@ if (process.argv.includes("--restart")) {
   const recovered = await waitFor(b,"Record sale of 3");
   await click(b, recovered, "Confirm", "Remaining stock: 117");
   assert.equal(query("examples", `SELECT count(*) FROM demo_sales WHERE tenant='${t2}'`),"1");
+  // Hold promotion until we can kill the bridge after acknowledgment and
+  // before the event reaches a conversation queue.
+  assert.match(channel, /^\d+$/);
+  const gate = spawn("docker", ["compose", "exec", "-T", "db", "psql", "-U", "bridge", "-d", "bridge", "-qAt"],
+    { stdio: ["pipe", "pipe", "inherit"] });
+  const gateExit = once(gate, "exit");
+  let gateOutput = "";
+  gate.stdout.setEncoding("utf8").on("data", data => { gateOutput += data; });
+  gate.stdin.write(`SELECT pg_advisory_lock(hashtextextended('webhook-inbox:${channel}',0));\nSELECT 'gate-open';\n`);
+  const priorReplies = new Set((await transcript(b)).map(row => row.id));
+  const staged = inbound({ ...b, text: "/help" });
+  try {
+    await until(() => gateOutput.includes("gate-open"), "inbox promotion lock");
+    await send(staged);
+    assert.equal(query("bridge", `SELECT count(*) FROM webhook_inbox
+      WHERE channel='${channel}' AND events @> '[{"Message":{"provider_id":"${staged.id}"}}]'`), "1");
+    compose("kill", "-s", "SIGKILL", "bridge");
+  } finally {
+    gate.stdin.end();
+    await gateExit;
+    compose("start", "bridge");
+  }
+  await until(async () => fetch(`${base}/ready`).then(r => r.ok).catch(() => false), "bridge restart");
+  await waitFor(b, "Ask your administrator for a WhatsApp invitation", priorReplies);
+  assert.equal(query("bridge", `SELECT count(*) FROM webhook_inbox
+    WHERE events @> '[{"Message":{"provider_id":"${staged.id}"}}]'`), "0");
+  console.log("Acknowledged webhook recovered after a crash before routing");
   console.log("Restart, unavailable downstream application, 24-hour window and outbound idempotency verified");
 }
 

@@ -1,3 +1,5 @@
+mod batch;
+
 use crate::App;
 use bridge_core::{Choice, Incoming, MessageEvent, Outgoing, digest};
 use bridge_store::{self as store, Job, Membership, NewMessage, Session};
@@ -29,14 +31,60 @@ pub async fn lock_identity(tx: &mut PgConnection, identity: Uuid) -> Result<(), 
 
 pub async fn route_next(app: &App) -> anyhow::Result<bool> {
     let mut tx = app.db.begin().await?;
-    let Some(job) = store::lock_inbound(&mut tx).await? else {
+    let jobs = store::lock_inbound(&mut tx, 32).await?;
+    let Some(job) = jobs.first() else {
         tx.rollback().await?;
         return Ok(false);
     };
+    let simple: Vec<_> = jobs
+        .iter()
+        .map_while(|job| {
+            let payload: Payload = serde_json::from_value(job.payload.clone()).ok()?;
+            batch::compatible(&payload).then_some((job, payload))
+        })
+        .collect();
+
+    if simple.len() > 1 {
+        match batch::route(app, &mut tx, simple).await {
+            Ok(result) if !result.accepted.is_empty() => {
+                tx.commit().await?;
+                let now = Utc::now();
+                for accepted_at in result.accepted {
+                    observe_routing(app, now, accepted_at);
+                }
+                if result.replies {
+                    app.wake.send.notify_waiters();
+                }
+                if result.callbacks {
+                    app.wake.callback.notify_waiters();
+                }
+                return Ok(true);
+            }
+            Ok(_) => (),
+            Err(_) => {
+                tracing::warn!(job_id = job.id, "routing batch rolled back");
+            }
+        }
+        tx.rollback().await?;
+        let mut tx = app.db.begin().await?;
+        let jobs = store::lock_inbound(&mut tx, 1).await?;
+        if let Some(job) = jobs.first() {
+            return finish_individual(app, tx, job).await;
+        }
+        return Ok(false);
+    }
+    finish_individual(app, tx, job).await
+}
+
+async fn finish_individual(
+    app: &App,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    job: &Job,
+) -> anyhow::Result<bool> {
     // Roll back one job's domain changes before scheduling its retry. The
     // outer transaction keeps the queue row locked throughout.
     let mut attempt = tx.begin().await?;
-    let routed = match route(app, &mut attempt, &job).await {
+    let routed = match route(app, &mut attempt, job).await {
         Ok(routed) => {
             attempt.commit().await?;
             routed
@@ -44,16 +92,14 @@ pub async fn route_next(app: &App) -> anyhow::Result<bool> {
         Err(_) => {
             tracing::warn!(job_id = job.id, "inbound job processing failed");
             attempt.rollback().await?;
-            store::record_inbound_failure(&mut tx, &job).await?;
+            store::record_inbound_failure(&mut tx, job).await?;
             tx.commit().await?;
             return Ok(true);
         }
     };
-    store::finish(&mut tx, &job, "done", None).await?;
+    store::finish(&mut tx, job, "done", None).await?;
     tx.commit().await?;
-    if let Ok(elapsed) = (Utc::now() - job.accepted_at).to_std() {
-        app.metrics.routing.observe(elapsed);
-    }
+    observe_routing(app, Utc::now(), job.accepted_at);
     match routed {
         Routed::Reply => app.wake.send.notify_one(),
         Routed::Callback => app.wake.callback.notify_one(),
@@ -62,17 +108,48 @@ pub async fn route_next(app: &App) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+fn observe_routing(app: &App, now: chrono::DateTime<Utc>, accepted_at: chrono::DateTime<Utc>) {
+    if let Ok(elapsed) = (now - accepted_at).to_std() {
+        app.metrics.routing.observe(elapsed);
+    }
+}
+
+fn is_control(text: &str) -> bool {
+    matches!(text, "/logout" | "/switch")
+        || text.starts_with("/switch ")
+        || text.starts_with("/join ")
+}
+
+fn window_timestamp(
+    now: chrono::DateTime<Utc>,
+    at: chrono::DateTime<Utc>,
+) -> Option<chrono::DateTime<Utc>> {
+    if at <= now + Duration::minutes(5) && at > now - Duration::hours(24) {
+        Some(at.min(chrono::DateTime::from_timestamp_secs(now.timestamp()).expect("current time")))
+    } else {
+        None
+    }
+}
+
+fn help_text(app: &App) -> String {
+    format!(
+        "Use /switch to choose a workspace or /logout to end your session. Ask your administrator for a WhatsApp invitation. Support: {}",
+        app.support
+    )
+}
+
+fn no_session_text() -> &'static str {
+    "Use /switch to choose a workspace. If you have no access, ask your administrator for an invitation."
+}
+
+fn supported_types_text() -> &'static str {
+    "This service supports text and menu selections. Use /help for assistance."
+}
+
 async fn route(app: &App, tx: &mut PgConnection, job: &Job) -> anyhow::Result<Routed> {
     let payload: Payload = serde_json::from_value(job.payload.clone())?;
-    let now = Utc::now();
-    if payload.message.at <= now + Duration::minutes(5)
-        && payload.message.at > now - Duration::hours(24)
-    {
+    if let Some(at) = window_timestamp(Utc::now(), payload.message.at) {
         lock_identity(tx, payload.identity).await?;
-        let at = payload
-            .message
-            .at
-            .min(chrono::DateTime::from_timestamp_secs(now.timestamp()).expect("current time"));
         let applied = sqlx::query(
             "UPDATE identities SET last_inbound=GREATEST(last_inbound,$2)
             WHERE id=$1 AND NOT EXISTS (
@@ -100,11 +177,19 @@ async fn handle(app: &App, tx: &mut PgConnection, payload: Payload) -> anyhow::R
             return join(app, tx, identity, &message, code.trim()).await;
         }
         match text {
-            "/help" | "/start" => return say(app, tx, identity, None,
-                Outgoing::text(format!("Use /switch to choose a workspace or /logout to end your session. Ask your administrator for a WhatsApp invitation. Support: {}",app.support))).await,
+            "/help" | "/start" => {
+                return say(app, tx, identity, None, Outgoing::text(help_text(app))).await;
+            }
             "/logout" => {
                 store::session(tx, identity, None).await?;
-                return say(app, tx, identity, None, Outgoing::text("Signed out. Use /switch to choose an authorized workspace.")).await;
+                return say(
+                    app,
+                    tx,
+                    identity,
+                    None,
+                    Outgoing::text("Signed out. Use /switch to choose an authorized workspace."),
+                )
+                .await;
             }
             _ => (),
         }
@@ -172,9 +257,7 @@ async fn handle(app: &App, tx: &mut PgConnection, payload: Payload) -> anyhow::R
                 tx,
                 identity,
                 None,
-                Outgoing::text(
-                    "This service supports text and menu selections. Use /help for assistance.",
-                ),
+                Outgoing::text(supported_types_text()),
             )
             .await
         }
@@ -388,7 +471,7 @@ async fn stale(app: &App, tx: &mut PgConnection, identity: Uuid) -> anyhow::Resu
 }
 
 async fn no_session(app: &App, tx: &mut PgConnection, identity: Uuid) -> anyhow::Result<Routed> {
-    say(app,tx,identity,None,Outgoing::text("Use /switch to choose a workspace. If you have no access, ask your administrator for an invitation.")).await
+    say(app, tx, identity, None, Outgoing::text(no_session_text())).await
 }
 
 async fn invalid_invite(

@@ -185,15 +185,16 @@ pub async fn enqueue(
 
 /// Inbound processing consists entirely of PostgreSQL work. Claim the oldest
 /// ready job per lane with a row lock held through the routing transaction.
-pub async fn lock_inbound(tx: &mut PgConnection) -> Result<Option<Job>, Error> {
+pub async fn lock_inbound(tx: &mut PgConnection, limit: i64) -> Result<Vec<Job>, Error> {
     sqlx::query_as(
         "SELECT j.id,j.app_id,j.payload,j.attempts,j.accepted_at
         FROM inbound_lane_heads h JOIN jobs j ON j.id=h.job_id
         WHERE h.ready_at<=now() AND j.state='pending' AND j.ready_at<=now()
         AND (j.lease_until IS NULL OR j.lease_until<=now())
-        ORDER BY h.ready_at,h.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED",
+        ORDER BY h.ready_at,h.job_id LIMIT $1 FOR UPDATE OF j SKIP LOCKED",
     )
-    .fetch_optional(tx)
+    .bind(limit)
+    .fetch_all(tx)
     .await
 }
 
@@ -228,14 +229,12 @@ async fn claim_on<'e>(
     kind: &str,
 ) -> Result<Option<Job>, Error> {
     sqlx::query_as("WITH candidate AS (
-        SELECT j.id FROM jobs j
-        WHERE j.kind=$1 AND j.state='pending' AND j.ready_at<=now()
+        SELECT j.id FROM outbound_lane_heads h JOIN jobs j ON j.id=h.job_id
+        WHERE h.kind=$1 AND h.ready_at<=now() AND j.state='pending' AND j.ready_at<=now()
         AND (j.lease_until IS NULL OR (j.kind<>'send' AND j.lease_until<=now()))
-        AND NOT EXISTS (SELECT 1 FROM jobs p
-            WHERE p.kind=j.kind AND p.lane=j.lane AND p.id<j.id AND p.state='pending')
         AND (j.kind<>'callback' OR (SELECT count(*) FROM jobs c
             WHERE c.kind='callback' AND c.app_id=j.app_id AND c.state='pending' AND c.lease_until>now())<2)
-        ORDER BY j.ready_at, j.id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+        ORDER BY h.ready_at,h.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
     ) UPDATE jobs SET lease_until=now()+interval '30 seconds', attempts=attempts+1
       FROM candidate WHERE jobs.id=candidate.id
       RETURNING jobs.id,jobs.app_id,jobs.payload,jobs.attempts,jobs.accepted_at")
