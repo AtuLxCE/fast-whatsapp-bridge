@@ -1,0 +1,10 @@
+.git
+target
+node_modules
+dist
+sdk/dist
+.env
+.env.*
+*.swp
+*.swo
+*~

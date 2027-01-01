@@ -1,0 +1,294 @@
+openapi: 3.1.0
+info:
+  title: Fast WhatsApp Bridge
+  version: 0.1.0
+servers:
+  - url: http://127.0.0.1:8098
+security:
+  - ApplicationKey: []
+paths:
+  /v1/tenants:
+    post:
+      summary: Create or rename a tenant by application-specific external ID
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [external_id, name]
+              properties:
+                external_id: {type: string, minLength: 1, maxLength: 100}
+                name: {type: string, minLength: 1, maxLength: 60}
+      responses:
+        '200':
+          description: Tenant ID
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tenant_id]
+                properties:
+                  tenant_id: {$ref: '#/components/schemas/Id'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/invitations:
+    post:
+      summary: Issue a single-use invitation valid for 15 minutes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [tenant_id, user_id, phone]
+              properties:
+                tenant_id: {$ref: '#/components/schemas/Id'}
+                user_id: {type: string, minLength: 1, maxLength: 128}
+                phone: {type: string, pattern: '^[+]?[1-9][0-9]{6,14}$'}
+      responses:
+        '201':
+          description: Invitation link
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invitation_id, url, expires_at]
+                properties:
+                  invitation_id: {$ref: '#/components/schemas/Id'}
+                  url: {type: string, format: uri}
+                  expires_at: {type: string, format: date-time}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/invitations/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      summary: Look up the invitation and resulting membership
+      responses:
+        '200':
+          description: Invitation status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {enum: [new, pending, redeemed, expired, revoked]}
+                  membership_id: {$ref: '#/components/schemas/Id'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/invitations/{id}/approve:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    post:
+      summary: Approve a pending identity using the code verified by an administrator
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [pairing_code]
+              properties:
+                pairing_code: {type: string, minLength: 12, maxLength: 12}
+      responses:
+        '200':
+          description: Approved membership
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [membership_id]
+                properties:
+                  membership_id: {$ref: '#/components/schemas/Id'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/memberships/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    delete:
+      summary: Revoke a membership and its outstanding invitations
+      responses:
+        '204': {description: Revoked}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/messages:
+    post:
+      summary: Queue a reply to an active conversation
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 128}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - type: object
+                  required: [conversation_id]
+                  properties:
+                    conversation_id: {$ref: '#/components/schemas/Id'}
+                - $ref: '#/components/schemas/Outgoing'
+      responses:
+        '200': {$ref: '#/components/responses/Delivery'}
+        '202': {$ref: '#/components/responses/Delivery'}
+        '409': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/messages/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      summary: Read the current delivery state
+      responses:
+        '200': {$ref: '#/components/responses/Delivery'}
+        default: {$ref: '#/components/responses/Error'}
+  /webhooks/whatsapp:
+    get:
+      security: []
+      summary: Verify Meta's webhook subscription
+      parameters:
+        - {in: query, name: hub.mode, required: true, schema: {const: subscribe}}
+        - {in: query, name: hub.verify_token, required: true, schema: {type: string}}
+        - {in: query, name: hub.challenge, required: true, schema: {type: string}}
+      responses:
+        '200': {description: Challenge returned as text}
+        '401': {description: Verification failed}
+    post:
+      security: []
+      summary: Persist a signed WhatsApp webhook batch
+      parameters:
+        - {in: header, name: X-Hub-Signature-256, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [object, entry]}
+      responses:
+        '200': {description: Queued or ignored}
+        default: {$ref: '#/components/responses/Error'}
+  /health:
+    get:
+      security: []
+      responses:
+        '200': {description: Service running}
+  /ready:
+    get:
+      security: []
+      responses:
+        '200': {description: PostgreSQL reachable}
+        '503': {description: PostgreSQL unavailable}
+  /metrics:
+    get:
+      security: []
+      responses:
+        '200': {description: Prometheus latency histograms and queue counts}
+webhooks:
+  messageReceived:
+    post:
+      security: []
+      summary: Deliver a normalized inbound event to the configured app callback
+      description: Retry deliveries reuse event_id. Deduplicate by event_id before applying business changes.
+      parameters:
+        - {in: header, name: X-Bridge-Timestamp, required: true, schema: {type: string}}
+        - {in: header, name: X-Bridge-Signature, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/MessageEvent'}
+      responses:
+        '204': {description: App accepted event. Any 2xx is treated as success.}
+        '503': {description: Temporary failure. HTTP 408, 425, 429 and 5xx are retried.}
+components:
+  securitySchemes:
+    ApplicationKey: {type: http, scheme: bearer}
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      schema: {$ref: '#/components/schemas/Id'}
+  schemas:
+    Id: {type: string, format: uuid}
+    Delivery:
+      type: object
+      required: [id, status]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        status: {enum: [queued, sent, delivered, read, failed, unknown]}
+    Choice:
+      type: object
+      required: [id, title]
+      properties:
+        id: {type: string, minLength: 1, maxLength: 128}
+        title: {type: string, minLength: 1, maxLength: 24}
+    Outgoing:
+      type: object
+      required: [type, text]
+      properties:
+        text: {type: string, minLength: 1, maxLength: 4096}
+      oneOf:
+        - properties:
+            type: {const: text}
+        - required: [buttons]
+          properties:
+            type: {const: buttons}
+            text: {maxLength: 1024}
+            buttons:
+              type: array
+              minItems: 1
+              maxItems: 3
+              items:
+                allOf:
+                  - $ref: '#/components/schemas/Choice'
+                  - properties:
+                      title: {maxLength: 20}
+        - required: [button, rows]
+          properties:
+            type: {const: list}
+            text: {maxLength: 1024}
+            button: {type: string, minLength: 1, maxLength: 20}
+            rows:
+              type: array
+              minItems: 1
+              maxItems: 10
+              items: {$ref: '#/components/schemas/Choice'}
+    MessageEvent:
+      type: object
+      required: [version, event, event_id, tenant_id, user_id, conversation_id, received_at, message]
+      properties:
+        version: {const: '1'}
+        event: {const: message.received}
+        event_id: {$ref: '#/components/schemas/Id'}
+        tenant_id: {$ref: '#/components/schemas/Id'}
+        user_id: {type: string}
+        conversation_id: {$ref: '#/components/schemas/Id'}
+        received_at: {type: string, format: date-time}
+        message:
+          oneOf:
+            - type: object
+              required: [type, text]
+              properties:
+                type: {const: text}
+                text: {type: string}
+            - type: object
+              required: [type, id]
+              properties:
+                type: {const: selection}
+                id: {type: string}
+  responses:
+    Delivery:
+      description: Current delivery state
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Delivery'}
+    Error:
+      description: Request failed
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error: {type: string}

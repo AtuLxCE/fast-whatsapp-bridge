@@ -1,0 +1,89 @@
+x-bridge-image: &bridge-image
+  image: fast-whatsapp-bridge:local
+  build: .
+x-demo-image: &demo-image
+  image: fast-whatsapp-demo:local
+  build:
+    context: .
+    dockerfile: examples/Dockerfile
+x-demo-env: &demo-env
+  BRIDGE_URL: http://bridge:8098
+  DEMO_DATABASE_URL: postgres://bridge:local-dev@db:5432/examples
+x-bridge-db: &bridge-db
+  DATABASE_URL: postgres://bridge:local-dev@db:5432/bridge
+  ALLOW_HTTP_CALLBACKS: "true"
+x-inventory-key: &inventory-key local-inventory-api-key-change-me
+x-inventory-secret: &inventory-secret local-inventory-signing-key-change-me
+x-travel-key: &travel-key local-travel-api-key-change-me
+x-travel-secret: &travel-secret local-travel-signing-key-change-me
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: bridge
+      POSTGRES_USER: bridge
+      POSTGRES_PASSWORD: local-dev
+    volumes:
+      - database:/var/lib/postgresql/data
+      - ./examples/init-demo.sql:/docker-entrypoint-initdb.d/01-examples.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bridge -d bridge && psql -U bridge -d examples -tAc 'SELECT 1'"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  bridge:
+    <<: *bridge-image
+    environment:
+      <<: *bridge-db
+      BRIDGE_PROVIDER: simulator
+      WHATSAPP_PHONE_NUMBER_ID: "1000001"
+      WHATSAPP_BOT_PHONE: "15550100000"
+      SIMULATOR_KEY: local-simulator-key-change-me
+      META_APP_SECRET: local-meta-secret-change-me
+      META_VERIFY_TOKEN: local-meta-verify-token
+      BRIDGE_SUPPORT: support@example.invalid
+    ports:
+      - "127.0.0.1:${BRIDGE_PORT:-8098}:8098"
+    depends_on:
+      db:
+        condition: service_healthy
+  provision:
+    <<: *bridge-image
+    environment:
+      <<: *bridge-db
+      INVENTORY_KEY: *inventory-key
+      INVENTORY_SECRET: *inventory-secret
+      TRAVEL_KEY: *travel-key
+      TRAVEL_SECRET: *travel-secret
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        APP_API_KEY="$$INVENTORY_KEY" APP_CALLBACK_SECRET="$$INVENTORY_SECRET" whatsapp-bridge app ensure inventory http://inventory:3000/events
+        APP_API_KEY="$$TRAVEL_KEY" APP_CALLBACK_SECRET="$$TRAVEL_SECRET" whatsapp-bridge app ensure travel http://travel:3000/events
+  inventory:
+    <<: *demo-image
+    environment:
+      <<: *demo-env
+      DEMO_APP: inventory
+      APP_API_KEY: *inventory-key
+      APP_CALLBACK_SECRET: *inventory-secret
+    depends_on:
+      provision:
+        condition: service_completed_successfully
+  travel:
+    <<: *demo-image
+    environment:
+      <<: *demo-env
+      DEMO_APP: travel
+      APP_API_KEY: *travel-key
+      APP_CALLBACK_SECRET: *travel-secret
+    depends_on:
+      provision:
+        condition: service_completed_successfully
+
+volumes:
+  database:

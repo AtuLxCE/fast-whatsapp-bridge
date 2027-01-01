@@ -1,0 +1,14 @@
+{
+  "name": "fast-whatsapp-bridge",
+  "private": true,
+  "type": "module",
+  "workspaces": ["sdk"],
+  "scripts": {
+    "build": "tsc",
+    "demo": "node dist/examples/server.js",
+    "test:e2e": "node scripts/e2e.mjs"
+  },
+  "engines": {"node": ">=22"},
+  "dependencies": {"pg": "^8.16.3"},
+  "devDependencies": {"@types/node": "^22.0.0", "@types/pg": "^8.15.6", "typescript": "~5.9.3"}
+}

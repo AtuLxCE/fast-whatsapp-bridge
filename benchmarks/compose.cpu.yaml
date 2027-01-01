@@ -1,0 +1,5 @@
+services:
+  bridge:
+    cpuset: "0-3"
+  db:
+    cpuset: "0-3"

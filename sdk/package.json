@@ -1,0 +1,10 @@
+{
+  "name": "@fast-whatsapp/bridge",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": ["dist"],
+  "scripts": {"build": "tsc -p tsconfig.json", "prepack": "npm run build"},
+  "engines": {"node": ">=22"}
+}

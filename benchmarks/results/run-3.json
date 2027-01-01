@@ -1,0 +1,14 @@
+{
+  "startedAt": "2027-01-01T07:28:25.511Z",
+  "offeredSeconds": 30,
+  "elapsedSeconds": 30.014,
+  "webhooksAcknowledged": 3150,
+  "eventsRouted": 31500,
+  "events": 31500,
+  "offeredEventsPerSecond": 1050,
+  "webhookBatch": 10,
+  "acknowledgedPerSecond": 1050,
+  "routedPerSecondIncludingDrain": 1049,
+  "ackRoundTripP95Ms": 6.7,
+  "routingP95UpperBoundMs": 10
+}
