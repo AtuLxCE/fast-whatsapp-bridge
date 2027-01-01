@@ -7,6 +7,9 @@ project="wa-compare-$$"
 network="${project}_default"
 temp_dir=$(mktemp -d)
 ruwa_pid=
+if [[ "${1:-}" == "--callbacks" ]]; then
+  export BENCH_CALLBACK_SECRET=local-benchmark-callback-signing-key
+fi
 compose=(docker compose -p "$project" -f compose.yaml -f benchmarks/compose.cpu.yaml -f benchmarks/head-to-head/compose.yaml)
 
 cleanup() {
@@ -94,7 +97,7 @@ RUWA_BIND=127.0.0.1:8129 RUWA_API_TOKEN=local-benchmark-admin \
 ruwa_pid=$!
 
 docker run -d --name "$project-sink" --network "$network" --cpuset-cpus 0-3 \
-  -p 127.0.0.1:8131:8131 -v "$PWD/scripts/benchmark-callback.mjs:/opt/sink.mjs:ro" \
+  -p 127.0.0.1:8131:8131 -e BENCH_CALLBACK_SECRET -v "$PWD/scripts/benchmark-callback.mjs:/opt/sink.mjs:ro" \
   fast-whatsapp-demo:local node /opt/sink.mjs >&2
 WAXUM_CALLBACK_HOST=$(docker inspect "$project-sink" --format "{{(index .NetworkSettings.Networks \"$network\").IPAddress}}")
 export WAXUM_CALLBACK_HOST
@@ -113,6 +116,23 @@ await_http http://127.0.0.1:8131/counts
 
 if [[ "${1:-}" == "--smoke" ]]; then
   for target in bridge ruwa waxum; do run_case "$target" 100 2; done
+  exit
+fi
+
+if [[ "${1:-}" == "--callbacks" ]]; then
+  "${compose[@]}" exec -T -e APP_API_KEY=local-benchmark-api-key-1234 \
+    -e APP_CALLBACK_SECRET="$BENCH_CALLBACK_SECRET" bridge whatsapp-bridge app ensure \
+    benchmark "http://$WAXUM_CALLBACK_HOST:8131/events" >&2
+  for rate in ${BENCH_CALLBACK_RATES:-1000 5000 10000 15000 20000}; do
+    reset_bridge
+    "${compose[@]}" exec -T db psql -U bridge -d bridge -v ON_ERROR_STOP=1 >&2 < benchmarks/head-to-head/callback-fixture.sql
+    "${compose[@]}" exec -T db psql -U bridge -d bridge -v ON_ERROR_STOP=1 -c "ANALYZE" >&2
+    docker pause "$project-waxum" >&2
+    run_case bridge "$rate" 8
+    "${compose[@]}" stop bridge >&2
+    docker unpause "$project-waxum" >&2
+    if [[ -z "${BENCH_SKIP_WAXUM:-}" ]]; then run_case waxum "$rate" 8; fi
+  done
   exit
 fi
 

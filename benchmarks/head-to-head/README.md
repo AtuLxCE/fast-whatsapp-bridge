@@ -1,8 +1,27 @@
 # Cloud API webhook comparison
 
-## Durable inbox vs Waxum
+## Matched signed application callbacks
 
-The [current bridge build](https://github.com/AtuLxCE/fast-whatsapp-bridge/tree/c1f0c8610d928523ff6b3a0caae0570277b4f79d) was tested against the same Waxum v0.20.0 binary on four shared logical CPUs of an AMD Ryzen 9 7900X. PostgreSQL 16.13 ran with synchronous commit and fsync on. Each pair received eight seconds of signed traffic in batches of ten with up to 32 concurrent requests. The benchmark pauses Waxum and its callback receiver during bridge trials, stops the bridge during Waxum trials, and clears synthetic bridge data between rates.
+Both bridges receive signed Meta-format text events over local HTTP and deliver a signed HTTP callback per event to the same receiver. The receiver verifies each signature and counts unique synthetic event IDs. Fast WhatsApp Bridge routes through one application with 1,000 pre-linked staff conversations. Waxum uses one Cloud API session and its HTTP webhook target. Each trial schedules eight seconds of events in batches of ten with 32 concurrent inbound requests. The generator stops attempting new requests at 18 seconds. The receiver counts actual arrivals by that deadline, and p95 measures scheduled event time to receipt for callbacks that arrived by then. This test uses synthetic messages and a healthy callback receiver.
+
+The products ran one at a time. Each product, the receiver, the load generator and PostgreSQL 16.13 shared the same four logical CPUs on an AMD Ryzen 9 7900X. PostgreSQL used synchronous commits and fsync. The Waxum binary was pinned to the published Linux x86-64 release. [Waxum v0.20.0](https://github.com/imtaqin/waxum/releases/tag/v0.20.0)
+
+The baseline bridge used commit [`c1f0c86`](https://github.com/AtuLxCE/fast-whatsapp-bridge/tree/c1f0c8610d928523ff6b3a0caae0570277b4f79d).
+
+Waxum verifies and normalizes the inbound webhook, then launches HTTP fan-out in the background. Its HTTP path has retries and dead letters. Pending tasks and in-progress retries can disappear if the process stops before delivery or a dead-letter write. Waxum also supports NATS, which this comparison does not exercise. [Cloud webhook receiver](https://github.com/imtaqin/waxum/blob/b0d92fabf1cf64119609478d4765da452cd7b4a9/src/api/cloud/connection/handlers.rs#L208) · [Callback fan-out and retries](https://github.com/imtaqin/waxum/blob/b0d92fabf1cf64119609478d4765da452cd7b4a9/src/state.rs#L1469)
+
+Fast WhatsApp Bridge commits receipt before acknowledgment, routes messages through per-conversation queues and persists callback jobs. The dispatcher leases and completes those jobs in batches with bounded concurrency. PostgreSQL JIT is disabled on bridge connections. In one deep-queue query plan, the indexed callback selection took under 1 ms and JIT compilation took approximately 27 ms. The dispatcher walks ready lane heads, looks up each job by primary key, and bounds the lease update. Other workers constrain both sides of their queue joins to their own job kind so that idle workers avoid scanning the callback backlog.
+
+```sh
+npm ci
+bash benchmarks/head-to-head/run.sh --callbacks > callbacks.ndjson
+```
+
+Use `BENCH_CALLBACK_RATES="1000 5000"` to select rates. The runner pins both products and the receiver to logical CPUs 0–3. It clears synthetic bridge data between cases.
+
+## Historical durable inbox vs Waxum
+
+The [durable inbox build](https://github.com/AtuLxCE/fast-whatsapp-bridge/tree/c1f0c8610d928523ff6b3a0caae0570277b4f79d) was tested against the same Waxum v0.20.0 binary on four shared logical CPUs of an AMD Ryzen 9 7900X. PostgreSQL 16.13 ran with synchronous commit and fsync on. Each pair received eight seconds of signed traffic in batches of ten with up to 32 concurrent requests. The benchmark pauses Waxum and its callback receiver during bridge trials, stops the bridge during Waxum trials, and clears synthetic bridge data between rates.
 
 At **15,000 offered events/s**, Fast WhatsApp Bridge acknowledged **14,980 events/s** and Waxum acknowledged **2,315 events/s** on the same four logical CPUs. At 1,000 events/s, Waxum had lower p95 acknowledgment latency (1.06 ms versus 1.35 ms).
 
@@ -23,7 +42,7 @@ The common deadline is 18 seconds after the first request was scheduled. An unlo
 
 The bridge now acknowledges after a durable inbox append. PostgreSQL promotes known senders in batches, the Rust workers route independent conversations in one transaction, and each outbound worker finds eligible work through an index of conversation heads. A restart test killed the bridge after an acknowledged event was staged and then verified that it reached the simulator after restart.
 
-[Latest raw results](durable-waxum.ndjson) · [Interim run before PostgreSQL inbox promotion](inbox-before-sql-promotion.ndjson)
+[Durable inbox results](durable-waxum.ndjson) · [Interim run before PostgreSQL inbox promotion](inbox-before-sql-promotion.ndjson)
 
 ```sh
 npm ci

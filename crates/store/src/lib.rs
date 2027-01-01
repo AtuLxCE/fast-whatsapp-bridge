@@ -1,29 +1,30 @@
+pub mod callbacks;
+
 use bridge_core::{Outgoing, digest, token};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    PgConnection, PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use uuid::Uuid;
 
 pub type Db = PgPool;
 pub use sqlx::Error;
 
 pub async fn connect(url: &str, max: u32) -> anyhow::Result<Db> {
+    // These are short indexed transactions. On deep queues PostgreSQL can
+    // otherwise spend more time compiling a claim than finding the batch.
+    let options = url.parse::<PgConnectOptions>()?.options([("jit", "off")]);
     Ok(PgPoolOptions::new()
         .max_connections(max)
-        .connect(url)
+        .connect_with(options)
         .await?)
 }
 
 pub async fn migrate(db: &Db) -> anyhow::Result<()> {
     sqlx::migrate!().run(db).await?;
     Ok(())
-}
-
-#[derive(sqlx::FromRow)]
-pub struct Application {
-    pub id: Uuid,
-    pub callback_url: String,
-    pub callback_secret: String,
 }
 
 pub async fn provision(
@@ -59,13 +60,6 @@ pub async fn authenticate(db: &Db, key: &str) -> Result<Option<Uuid>, Error> {
     sqlx::query_scalar("SELECT id FROM applications WHERE api_key_hash = $1")
         .bind(digest(key))
         .fetch_optional(db)
-        .await
-}
-
-pub async fn application(db: &Db, id: Uuid) -> Result<Application, Error> {
-    sqlx::query_as("SELECT id, callback_url, callback_secret FROM applications WHERE id=$1")
-        .bind(id)
-        .fetch_one(db)
         .await
 }
 
@@ -189,7 +183,7 @@ pub async fn lock_inbound(tx: &mut PgConnection, limit: i64) -> Result<Vec<Job>,
     sqlx::query_as(
         "SELECT j.id,j.app_id,j.payload,j.attempts,j.accepted_at
         FROM inbound_lane_heads h JOIN jobs j ON j.id=h.job_id
-        WHERE h.ready_at<=now() AND j.state='pending' AND j.ready_at<=now()
+        WHERE h.ready_at<=now() AND j.kind='inbound' AND j.state='pending' AND j.ready_at<=now()
         AND (j.lease_until IS NULL OR j.lease_until<=now())
         ORDER BY h.ready_at,h.job_id LIMIT $1 FOR UPDATE OF j SKIP LOCKED",
     )
@@ -210,35 +204,19 @@ pub async fn record_inbound_failure(tx: &mut PgConnection, job: &Job) -> Result<
 }
 
 pub async fn claim(db: &Db, kind: &str) -> Result<Option<Job>, Error> {
-    if kind != "callback" {
-        return claim_on(db, kind).await;
-    }
-    // The callback scheduler lock is shared across replicas so one blocked
-    // application can hold at most two worker slots.
-    let mut tx = db.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(4147432304)")
-        .execute(&mut *tx)
-        .await?;
-    let job = claim_on(&mut *tx, kind).await?;
-    tx.commit().await?;
-    Ok(job)
-}
-
-async fn claim_on<'e>(
-    executor: impl sqlx::PgExecutor<'e>,
-    kind: &str,
-) -> Result<Option<Job>, Error> {
-    sqlx::query_as("WITH candidate AS (
+    sqlx::query_as(
+        "WITH candidate AS (
         SELECT j.id FROM outbound_lane_heads h JOIN jobs j ON j.id=h.job_id
-        WHERE h.kind=$1 AND h.ready_at<=now() AND j.state='pending' AND j.ready_at<=now()
+        WHERE h.kind=$1 AND j.kind=$1 AND h.ready_at<=now() AND j.state='pending' AND j.ready_at<=now()
         AND (j.lease_until IS NULL OR (j.kind<>'send' AND j.lease_until<=now()))
-        AND (j.kind<>'callback' OR (SELECT count(*) FROM jobs c
-            WHERE c.kind='callback' AND c.app_id=j.app_id AND c.state='pending' AND c.lease_until>now())<2)
         ORDER BY h.ready_at,h.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
     ) UPDATE jobs SET lease_until=now()+interval '30 seconds', attempts=attempts+1
       FROM candidate WHERE jobs.id=candidate.id
-      RETURNING jobs.id,jobs.app_id,jobs.payload,jobs.attempts,jobs.accepted_at")
-        .bind(kind).fetch_optional(executor).await
+      RETURNING jobs.id,jobs.app_id,jobs.payload,jobs.attempts,jobs.accepted_at",
+    )
+    .bind(kind)
+    .fetch_optional(db)
+    .await
 }
 
 pub async fn owns(tx: &mut PgConnection, job: &Job) -> Result<bool, Error> {

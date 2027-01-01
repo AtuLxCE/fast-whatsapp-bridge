@@ -8,7 +8,9 @@ const rate = Number(rawRate);
 const seconds = Number(rawSeconds);
 const batchSize = 10;
 const concurrency = 32;
+const callbackSecret = process.env.BENCH_CALLBACK_SECRET;
 assert.ok(["bridge", "ruwa", "waxum"].includes(target), "Choose bridge, ruwa or waxum");
+assert.ok(!callbackSecret || target !== "ruwa", "The signed callback comparison supports bridge and waxum");
 assert.ok(Number.isInteger(rate) && rate >= 10 && rate % batchSize === 0);
 assert.ok(Number.isInteger(seconds) && seconds > 0);
 assert.match(runId, /^[a-zA-Z0-9-]{1,80}$/);
@@ -38,34 +40,42 @@ async function admin(url, method, data) {
   return body ? JSON.parse(body) : null;
 }
 
-async function waxumReceiver() {
+async function callbackObserver() {
   const host = process.env.WAXUM_CALLBACK_HOST;
   assert.match(host ?? "", /^172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}$/, "Set the callback container's address");
-  const api = "http://127.0.0.1:8130/api/v1";
-  const path = `${api}/sessions/benchmark`;
-  const existing = await fetch(path, { headers: adminHeaders, signal: AbortSignal.timeout(5000) });
-  await existing.text();
-  if (existing.status === 404) {
-    await admin(`${api}/sessions`, "POST", {
-      id: "benchmark", webhook: { url: `http://${host}:8131/events`, events: ["message"] },
-    });
-    await admin(`${path}/cloud/connect`, "POST", {
-      waba_id: "1000002", phone_number_id: phoneNumberId,
-      access_token: "local-synthetic-token", app_secret: secret, webhook_verify_token: "bench",
-    });
-  } else {
-    assert.equal(existing.status, 200, "Read the Waxum benchmark session");
+  if (target === "waxum") {
+    const api = "http://127.0.0.1:8130/api/v1";
+    const path = `${api}/sessions/benchmark`;
+    const existing = await fetch(path, { headers: adminHeaders, signal: AbortSignal.timeout(5000) });
+    await existing.text();
+    if (existing.status === 404) {
+      await admin(`${api}/sessions`, "POST", {
+        id: "benchmark", webhook: { url: `http://${host}:8131/events`, events: ["message"], secret: callbackSecret },
+      });
+      await admin(`${path}/cloud/connect`, "POST", {
+        waba_id: "1000002", phone_number_id: phoneNumberId,
+        access_token: "local-synthetic-token", app_secret: secret, webhook_verify_token: "bench",
+      });
+    } else {
+      assert.equal(existing.status, 200, "Read the Waxum benchmark session");
+    }
   }
   let duplicates = 0;
+  let callbackP95Ms = null;
   return {
-    async count() {
-      const res = await fetch(`http://127.0.0.1:8131/counts?run=${runId}`, { signal: AbortSignal.timeout(5000) });
+    async count(deadline) {
+      const res = await fetch(
+        `http://127.0.0.1:8131/counts?run=${runId}&deadline=${deadline ?? ""}`,
+        { signal: AbortSignal.timeout(5000) },
+      );
       assert.ok(res.ok);
       const data = await res.json();
       duplicates = data.duplicates;
+      callbackP95Ms = data.callbackP95Ms;
       return data.unique;
     },
     duplicates: () => duplicates,
+    callbackP95Ms: () => callbackP95Ms,
     close: () => {},
   };
 }
@@ -93,12 +103,12 @@ function sign(body) {
   return `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
 }
 
-async function load(body, signature) {
+async function load(body, signature, timeout = 5000) {
   try {
     const result = await fetch(endpoint, {
       method: "POST", body,
       headers: { "content-type": "application/json", "x-hub-signature-256": signature },
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(timeout),
     });
     await result.arrayBuffer();
     return String(result.status);
@@ -125,13 +135,13 @@ try {
     }
   }
 
-  observer = target === "waxum" ? await waxumReceiver() : await databaseObserver();
-  const payload = (first, count) => JSON.stringify(envelope({
+  observer = target === "waxum" || callbackSecret ? await callbackObserver() : await databaseObserver();
+  const payload = (first, count, wallDeadline = 0) => JSON.stringify(envelope({
     messages: Array.from({ length: count }, (_, offset) => {
       const index = first + offset;
       return inbound({
         phone: `1555012${String(index % 1000).padStart(4, "0")}`,
-        text: "/help",
+        text: callbackSecret ? `bench ${runId} ${index} ${wallDeadline}` : "/help",
         id: `${prefix}${index}`,
       });
     }),
@@ -146,16 +156,20 @@ try {
   const scheduled = [];
   const responseCounts = {};
   let next = 0;
-  const startedAt = new Date().toISOString();
+  const wallStart = Date.now();
+  const startedAt = new Date(wallStart).toISOString();
   const start = performance.now();
   // Count both services at the same wall-clock deadline even when the load
   // generator is still sending requests to an overloaded implementation.
   const verificationWindowSeconds = seconds + 10;
+  const cutoff = start + verificationWindowSeconds * 1000;
+  const wallCutoff = wallStart + verificationWindowSeconds * 1000;
   const checkpoint = new Promise(resolve => {
     checkpointTimer = setTimeout(async () => {
       const observedAtSeconds = (performance.now() - start) / 1000;
       try {
-        resolve({ count: (await observer.count()) - 1, observedAtSeconds });
+        const count = (await observer.count(wallCutoff)) - 1;
+        resolve({ count, observedAtSeconds, callbackP95Ms: observer.callbackP95Ms?.() });
       } catch {
         resolve({ count: null, observedAtSeconds });
       }
@@ -163,14 +177,18 @@ try {
   });
   await Promise.all(Array.from({ length: concurrency }, async () => {
     while (next < batches) {
+      if (callbackSecret && performance.now() >= cutoff) break;
       const index = next++;
       const due = start + (1000 * index * batchSize) / rate;
       const wait = due - performance.now();
       if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
-      const body = payload(index * batchSize, batchSize);
+      const body = payload(index * batchSize, batchSize, wallStart + Math.round(1000 * index * batchSize / rate));
       const signature = sign(body);
       const sent = performance.now();
-      const status = await load(body, signature);
+      const requestTimeout = callbackSecret
+        ? Math.max(1, Math.min(5000, Math.ceil(cutoff - sent)))
+        : 5000;
+      const status = await load(body, signature, requestTimeout);
       const complete = performance.now();
       responseCounts[status] = (responseCounts[status] ?? 0) + 1;
       if (status === "200") {
@@ -195,7 +213,7 @@ try {
   let verification;
   if (verified === total && confirmationSeconds <= verificationWindowSeconds) {
     clearTimeout(checkpointTimer);
-    verification = { count: total, observedAtSeconds: confirmationSeconds };
+    verification = { count: total, observedAtSeconds: confirmationSeconds, callbackP95Ms: observer.callbackP95Ms?.() };
   } else {
     verification = await checkpoint;
   }
@@ -208,7 +226,9 @@ try {
 
   const result = {
     target, runId, startedAt, seconds, rate, batchSize, concurrency, eventsOffered: total,
+    eventsAttempted: Object.values(responseCounts).reduce((sum, count) => sum + count, 0) * batchSize,
     responseCounts, eventsVerified: verified, duplicateCallbacks: observer.duplicates(),
+    callbackP95Ms: verification.callbackP95Ms,
     verificationWindowSeconds, eventsVerifiedInWindow: verification.count,
     verificationObservedAtSeconds: Number(verification.observedAtSeconds.toFixed(3)),
     acknowledgmentSeconds: Number(acknowledgmentSeconds.toFixed(3)),

@@ -35,4 +35,4 @@ The generator schedules 105 signed requests per second, each carrying ten events
 
 ## Comparison with other bridges
 
-See the [head-to-head benchmark](benchmarks/head-to-head/README.md) for the same-machine comparison with Ruwa and Waxum, including acknowledgment latency, verified processing counts, and instructions to reproduce it.
+See the [head-to-head benchmark](benchmarks/head-to-head/README.md) for the same-machine comparison with Ruwa and Waxum, including signed application callback counts, end-to-end latency, and reproduction instructions.

@@ -37,6 +37,7 @@ struct Runtime {
     simulator_key: Option<String>,
     support: String,
     rate_limit: i32,
+    callback_per_app: i64,
     wake: Wakeups,
     metrics: Metrics,
 }
@@ -197,7 +198,7 @@ async fn main() -> anyhow::Result<()> {
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(8))
         .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(16)
+        .pool_max_idle_per_host(128)
         .build()?;
     let channel = required("WHATSAPP_PHONE_NUMBER_ID")?;
     ensure!(
@@ -246,6 +247,11 @@ async fn main() -> anyhow::Result<()> {
         setting("DB_INGRESS_CONNECTIONS", "4").parse()?,
     )
     .await?;
+    let callback_per_app = setting("APP_CALLBACK_CONCURRENCY", "64").parse()?;
+    ensure!(
+        (1..=64).contains(&callback_per_app),
+        "APP_CALLBACK_CONCURRENCY must be between 1 and 64"
+    );
     let app = App(Arc::new(Runtime {
         db: database,
         ingress_db,
@@ -254,6 +260,7 @@ async fn main() -> anyhow::Result<()> {
         channel,
         bot_phone,
         rate_limit,
+        callback_per_app,
         support,
         simulator_key,
         webhook_secret: required("META_APP_SECRET")?,

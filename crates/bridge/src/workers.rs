@@ -1,5 +1,7 @@
+mod callbacks;
+
 use crate::{App, api, routing};
-use bridge_core::{Outgoing, sign};
+use bridge_core::Outgoing;
 use bridge_store::{self as store, Job};
 use bridge_whatsapp::{Provider, SendResult, Status};
 use chrono::{Duration, Utc};
@@ -10,17 +12,12 @@ use uuid::Uuid;
 
 pub fn start(app: &App, stop: watch::Receiver<bool>) -> Vec<JoinHandle<()>> {
     let mut tasks = Vec::new();
-    for (kind, count) in [
-        ("ingress", 1),
-        ("inbound", 8),
-        ("callback", 8),
-        ("send", 8),
-        ("status", 2),
-    ] {
+    for (kind, count) in [("ingress", 1), ("inbound", 8), ("send", 8), ("status", 2)] {
         for _ in 0..count {
             tasks.push(tokio::spawn(run(app.clone(), kind, stop.clone())));
         }
     }
+    tasks.push(tokio::spawn(callbacks::run(app.clone(), stop.clone())));
     tasks.push(tokio::spawn(maintenance(app.clone(), stop)));
     tasks
 }
@@ -94,7 +91,6 @@ async fn process_one(app: &App, kind: &str) -> anyhow::Result<bool> {
         return Ok(false);
     };
     let result = match kind {
-        "callback" => callback(app, &job).await,
         "send" => send(app, &job).await,
         _ => status(app, &job).await,
     };
@@ -111,55 +107,6 @@ async fn retry(app: &App, job: &Job, reason: &str, maximum: i32) -> anyhow::Resu
     let mut tx = app.db.begin().await?;
     if store::owns(&mut tx, job).await? {
         store::retry(&mut tx, job, reason, maximum).await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-async fn callback(app: &App, job: &Job) -> anyhow::Result<()> {
-    let app_id = job
-        .app_id
-        .ok_or_else(|| anyhow::anyhow!("callback without application"))?;
-    let conversation = serde_json::from_value(job.payload["conversation_id"].clone())?;
-    let mut failure = None;
-    if app_authorized(app, app_id, conversation).await? {
-        let target = store::application(&app.db, app_id).await?;
-        let bytes = serde_json::to_vec(&job.payload)?;
-        let timestamp = Utc::now().timestamp().to_string();
-        let signature = sign(
-            &target.callback_secret,
-            &[timestamp.as_bytes(), b".", &bytes],
-        );
-        match app
-            .client
-            .post(crate::callback_url(&target.callback_url)?)
-            .header("content-type", "application/json")
-            .header("x-bridge-timestamp", &timestamp)
-            .header("x-bridge-signature", format!("sha256={signature}"))
-            .body(bytes)
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => (),
-            Ok(response)
-                if response.status().is_server_error()
-                    || matches!(response.status().as_u16(), 408 | 425 | 429) =>
-            {
-                failure = Some(("retryable callback response", true));
-            }
-            Ok(_) => failure = Some(("callback refused event", false)),
-            Err(_) => failure = Some(("callback transport error", true)),
-        }
-    }
-    let mut tx = app.db.begin().await?;
-    if store::owns(&mut tx, job).await? {
-        match failure {
-            Some((reason, true)) => {
-                store::retry(&mut tx, job, reason, 8).await?;
-            }
-            Some((reason, false)) => store::finish(&mut tx, job, "dead", Some(reason)).await?,
-            None => store::finish(&mut tx, job, "done", None).await?,
-        }
     }
     tx.commit().await?;
     Ok(())
