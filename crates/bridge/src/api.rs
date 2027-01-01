@@ -153,6 +153,26 @@ struct AcceptedBatch {
 }
 
 pub async fn promote_webhooks(app: &App) -> anyhow::Result<bool> {
+    let (mut inbound, mut statuses, needs_alias_resolution): (i32, i32, bool) =
+        sqlx::query_as("SELECT * FROM promote_webhook_inbox($1)")
+            .bind(&app.channel)
+            .fetch_one(&app.db)
+            .await?;
+    if needs_alias_resolution {
+        (inbound, statuses) = promote_with_alias_resolution(app).await?;
+    }
+    if inbound > 1 {
+        app.wake.inbound.notify_waiters();
+    } else if inbound == 1 {
+        app.wake.inbound.notify_one();
+    }
+    if statuses > 0 {
+        app.wake.status.notify_one();
+    }
+    Ok(inbound + statuses > 0)
+}
+
+async fn promote_with_alias_resolution(app: &App) -> anyhow::Result<(i32, i32)> {
     let mut tx = app.db.begin().await?;
     let owns_channel: bool = sqlx::query_scalar(
         "SELECT pg_try_advisory_xact_lock(hashtextextended('webhook-inbox:' || $1,0))",
@@ -161,7 +181,7 @@ pub async fn promote_webhooks(app: &App) -> anyhow::Result<bool> {
     .fetch_one(&mut *tx)
     .await?;
     if !owns_channel {
-        return Ok(false);
+        return Ok((0, 0));
     }
     let batches: Vec<AcceptedBatch> = sqlx::query_as(
         "SELECT id,accepted_at,events FROM webhook_inbox
@@ -171,7 +191,7 @@ pub async fn promote_webhooks(app: &App) -> anyhow::Result<bool> {
     .fetch_all(&mut *tx)
     .await?;
     if batches.is_empty() {
-        return Ok(false);
+        return Ok((0, 0));
     }
 
     let mut ids = Vec::with_capacity(batches.len());
@@ -186,48 +206,19 @@ pub async fn promote_webhooks(app: &App) -> anyhow::Result<bool> {
                 .map(|event| (event, batch.accepted_at)),
         );
     }
-    let mut inbound = 0;
-    let mut statuses = 0;
-    let entries: Vec<_> = events
+    let inbound = events
         .iter()
-        .map(|(event, accepted_at)| match event {
-            Event::Message(m) => {
-                inbound += 1;
-                json!({"kind":"inbound", "phone":m.phone, "bsuid":m.bsuid,
-                "dedupe":format!("in:{}:{}",app.channel,m.provider_id), "payload":m,
-                "accepted_at":accepted_at})
-            }
-            Event::Status(s) => {
-                statuses += 1;
-                let lane = format!("{}:{}", app.channel, s.provider_id);
-                json!({"kind":"status", "lane":lane, "dedupe":format!("status:{lane}:{}",s.status),
-                "payload":s,"accepted_at":accepted_at})
-            }
-        })
-        .collect();
-    let persisted: bool = sqlx::query_scalar("SELECT enqueue_known_webhook($1,$2)")
-        .bind(&app.channel)
-        .bind(sqlx::types::Json(entries))
-        .fetch_one(&mut *tx)
-        .await?;
-    if !persisted {
-        persist_with_identity_resolution(&mut tx, &app.channel, events).await?;
-    }
+        .filter(|event| matches!(event.0, Event::Message(_)))
+        .count() as i32;
+    let statuses = events.len() as i32 - inbound;
+    persist_with_identity_resolution(&mut tx, &app.channel, events).await?;
     sqlx::query("DELETE FROM webhook_inbox WHERE id=ANY($1)")
         .bind(ids)
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
 
-    if inbound > 1 {
-        app.wake.inbound.notify_waiters();
-    } else if inbound == 1 {
-        app.wake.inbound.notify_one();
-    }
-    if statuses > 0 {
-        app.wake.status.notify_one();
-    }
-    Ok(true)
+    Ok((inbound, statuses))
 }
 
 async fn persist_with_identity_resolution(

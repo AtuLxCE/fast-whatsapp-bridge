@@ -108,6 +108,7 @@ async function load(body, signature) {
 }
 
 let observer;
+let checkpointTimer;
 try {
   if (target === "ruwa") {
     const api = "http://127.0.0.1:8129/v1/sessions";
@@ -147,6 +148,19 @@ try {
   let next = 0;
   const startedAt = new Date().toISOString();
   const start = performance.now();
+  // Count both services at the same wall-clock deadline even when the load
+  // generator is still sending requests to an overloaded implementation.
+  const verificationWindowSeconds = seconds + 10;
+  const checkpoint = new Promise(resolve => {
+    checkpointTimer = setTimeout(async () => {
+      const observedAtSeconds = (performance.now() - start) / 1000;
+      try {
+        resolve({ count: (await observer.count()) - 1, observedAtSeconds });
+      } catch {
+        resolve({ count: null, observedAtSeconds });
+      }
+    }, verificationWindowSeconds * 1000);
+  });
   await Promise.all(Array.from({ length: concurrency }, async () => {
     while (next < batches) {
       const index = next++;
@@ -178,6 +192,13 @@ try {
     }
   }
   const confirmationSeconds = (performance.now() - start) / 1000;
+  let verification;
+  if (verified === total && confirmationSeconds <= verificationWindowSeconds) {
+    clearTimeout(checkpointTimer);
+    verification = { count: total, observedAtSeconds: confirmationSeconds };
+  } else {
+    verification = await checkpoint;
+  }
 
   function p95(values) {
     if (!values.length) return null;
@@ -188,6 +209,8 @@ try {
   const result = {
     target, runId, startedAt, seconds, rate, batchSize, concurrency, eventsOffered: total,
     responseCounts, eventsVerified: verified, duplicateCallbacks: observer.duplicates(),
+    verificationWindowSeconds, eventsVerifiedInWindow: verification.count,
+    verificationObservedAtSeconds: Number(verification.observedAtSeconds.toFixed(3)),
     acknowledgmentSeconds: Number(acknowledgmentSeconds.toFixed(3)),
     confirmationSeconds: Number(confirmationSeconds.toFixed(3)),
     acknowledgedEventsPerSecond: Math.round(acknowledgments.length * batchSize / acknowledgmentSeconds),
@@ -196,5 +219,6 @@ try {
   };
   console.log(JSON.stringify(result));
 } finally {
+  clearTimeout(checkpointTimer);
   await observer?.close();
 }
