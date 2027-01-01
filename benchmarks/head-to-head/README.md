@@ -1,5 +1,37 @@
 # Cloud API webhook comparison
 
+## Durable inbox vs Waxum
+
+The [current bridge build](https://github.com/AtuLxCE/fast-whatsapp-bridge/tree/c1f0c8610d928523ff6b3a0caae0570277b4f79d) was tested against the same Waxum v0.20.0 binary on four shared logical CPUs of an AMD Ryzen 9 7900X. PostgreSQL 16.13 ran with synchronous commit and fsync on. Each pair received eight seconds of signed traffic in batches of ten with up to 32 concurrent requests. The benchmark pauses Waxum and its callback receiver during bridge trials, stops the bridge during Waxum trials, and clears synthetic bridge data between rates.
+
+At **15,000 offered events/s**, Fast WhatsApp Bridge acknowledged **14,980 events/s** and Waxum acknowledged **2,315 events/s** on the same four logical CPUs. At 1,000 events/s, Waxum had lower p95 acknowledgment latency (1.06 ms versus 1.35 ms).
+
+| Offered events/s | Service | Ack events/s | Ack p95 | Scheduled to ack p95 | Verified by 18 s | Request errors |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | Fast WhatsApp Bridge | 1,001 | 1.35 ms | 1.39 ms | 8,000 / 8,000 | 0 |
+| 1,000 | Waxum v0.20.0 | 1,001 | 1.06 ms | 1.10 ms | 8,000 / 8,000 | 0 |
+| 5,000 | Fast WhatsApp Bridge | 4,999 | 11.66 ms | 11.60 ms | 36,460 / 40,000 | 0 |
+| 5,000 | Waxum v0.20.0 | 5,001 | 0.86 ms | 1.07 ms | 40,000 / 40,000 | 0 |
+| 10,000 | Fast WhatsApp Bridge | 10,000 | 8.72 ms | 8.50 ms | 80,000 / 80,000 | 0 |
+| 10,000 | Waxum v0.20.0 | 10,000 | 1.76 ms | 1.75 ms | 80,000 / 80,000 | 0 |
+| 15,000 | Fast WhatsApp Bridge | 14,980 | 19.18 ms | 25.37 ms | 89,540 / 120,000 | 0 |
+| 15,000 | Waxum v0.20.0 | 2,315 | 340.43 ms | 33,113.82 ms | 71,916 / 120,000 | 32 |
+
+At the highest offered rate, the bridge committed all 120,000 events without HTTP errors. Waxum had 32 request timeouts. The earlier inbox build also had higher acknowledgment throughput in an independent trial at 15,000 offered events/s, at 14,989 events/s versus Waxum's 3,085 events/s.
+
+The common deadline is 18 seconds after the first request was scheduled. An unloaded service normally acknowledges most requests in the first eight seconds. An overloaded service can fall behind the schedule. Its acknowledgment rate then uses the actual time through the last response. P95 HTTP acknowledgment and completed routing are separate measures. The verified count measures a committed routing job for this bridge and an observed HTTP callback for Waxum. The benchmark does not cover live Meta traffic.
+
+The bridge now acknowledges after a durable inbox append. PostgreSQL promotes known senders in batches, the Rust workers route independent conversations in one transaction, and each outbound worker finds eligible work through an index of conversation heads. A restart test killed the bridge after an acknowledged event was staged and then verified that it reached the simulator after restart.
+
+[Latest raw results](durable-waxum.ndjson) · [Interim run before PostgreSQL inbox promotion](inbox-before-sql-promotion.ndjson)
+
+```sh
+npm ci
+bash benchmarks/head-to-head/run.sh --waxum > durable-waxum.ndjson
+```
+
+The sections below record the earlier three-way comparison and optimization series.
+
 ## Workload and setup
 
 Each candidate receives the same shape of signed Meta Cloud API payload over local HTTP. A request contains ten distinct `/help` text events from a pool of 1,000 synthetic senders. The generator schedules a fixed rate and allows 32 concurrent requests. Requests use new message IDs across runs. One untimed probe checks that each instance rejects an invalid signature and actually processes a correctly signed message. There is no live WhatsApp traffic or account data.
