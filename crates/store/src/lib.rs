@@ -183,6 +183,31 @@ pub async fn enqueue(
     Ok(())
 }
 
+/// Inbound processing consists entirely of PostgreSQL work. Claim the oldest
+/// ready job per lane with a row lock held through the routing transaction.
+pub async fn lock_inbound(tx: &mut PgConnection) -> Result<Option<Job>, Error> {
+    sqlx::query_as(
+        "SELECT j.id,j.app_id,j.payload,j.attempts,j.accepted_at
+        FROM inbound_lane_heads h JOIN jobs j ON j.id=h.job_id
+        WHERE h.ready_at<=now() AND j.state='pending' AND j.ready_at<=now()
+        AND (j.lease_until IS NULL OR j.lease_until<=now())
+        ORDER BY h.ready_at,h.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED",
+    )
+    .fetch_optional(tx)
+    .await
+}
+
+pub async fn record_inbound_failure(tx: &mut PgConnection, job: &Job) -> Result<(), Error> {
+    let mut job = job.clone();
+    job.attempts =
+        sqlx::query_scalar("UPDATE jobs SET attempts=attempts+1 WHERE id=$1 RETURNING attempts")
+            .bind(job.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    retry(tx, &job, "internal processing failure", 8).await?;
+    Ok(())
+}
+
 pub async fn claim(db: &Db, kind: &str) -> Result<Option<Job>, Error> {
     if kind != "callback" {
         return claim_on(db, kind).await;
@@ -395,9 +420,25 @@ pub struct NewMessage<'a> {
 pub async fn create_message(tx: &mut PgConnection, message: NewMessage<'_>) -> Result<Uuid, Error> {
     let id = Uuid::new_v4();
     let mut wire = message.body.clone();
+    let mut selections = Vec::new();
+    if let Some(choices) = wire.choices_mut() {
+        for choice in choices {
+            let token = Uuid::new_v4();
+            selections.push(json!({"token":token,"choice":choice.id}));
+            choice.id = token.to_string();
+        }
+    }
     sqlx::query(
-        "INSERT INTO messages (id,channel,identity_id,app_id,conversation_id,idempotency_key,body)
-        VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        "WITH message AS (
+        INSERT INTO messages (id,channel,identity_id,app_id,conversation_id,idempotency_key,body)
+        VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id
+    ), choices AS (
+        INSERT INTO selections(token,message_id,choice,expires_at)
+        SELECT selection.token,message.id,selection.choice,now()+interval '15 minutes'
+        FROM message CROSS JOIN jsonb_to_recordset($8) AS selection(token uuid, choice text)
+    )
+    INSERT INTO jobs (kind,lane,app_id,payload)
+    SELECT 'send',$3::uuid::text,$4,$9 FROM message",
     )
     .bind(id)
     .bind(message.channel)
@@ -406,31 +447,9 @@ pub async fn create_message(tx: &mut PgConnection, message: NewMessage<'_>) -> R
     .bind(message.conversation)
     .bind(message.key)
     .bind(sqlx::types::Json(message.body))
-    .execute(&mut *tx)
-    .await?;
-    if let Some(choices) = wire.choices_mut() {
-        for choice in choices {
-            let selection = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO selections(token,message_id,choice,expires_at)
-                VALUES ($1,$2,$3,now()+interval '15 minutes')",
-            )
-            .bind(selection)
-            .bind(id)
-            .bind(&choice.id)
-            .execute(&mut *tx)
-            .await?;
-            choice.id = selection.to_string();
-        }
-    }
-    enqueue(
-        tx,
-        "send",
-        &message.identity.to_string(),
-        message.app,
-        None,
-        json!({"id":id,"wire":wire}),
-    )
+    .bind(sqlx::types::Json(selections))
+    .bind(json!({"id":id,"wire":wire}))
+    .execute(tx)
     .await?;
     Ok(id)
 }

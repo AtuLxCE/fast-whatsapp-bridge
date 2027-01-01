@@ -13,7 +13,10 @@ use bridge_whatsapp::Event;
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -145,46 +148,104 @@ async fn ingest(app: &App, body: &[u8]) -> Result<()> {
         })
         .collect();
     store::lock_identities(&mut tx, keys).await?;
+    let message_keys: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Message(message) => Some(format!("in:{}:{}", app.channel, message.provider_id)),
+            Event::Status(_) => None,
+        })
+        .collect();
+    let mut seen: HashSet<String> = if message_keys.is_empty() {
+        HashSet::new()
+    } else {
+        sqlx::query_scalar("SELECT dedupe FROM jobs WHERE dedupe = ANY($1)")
+            .bind(&message_keys)
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect()
+    };
+    let mut phones = Vec::new();
+    let mut bsuids = Vec::new();
+    for event in &events {
+        if let Event::Message(message) = event {
+            phones.extend(message.phone.as_deref());
+            bsuids.extend(message.bsuid.as_deref());
+        }
+    }
+    let identities: Vec<(Uuid, Option<String>, Option<String>)> = if phones.is_empty()
+        && bsuids.is_empty()
+    {
+        Vec::new()
+    } else {
+        sqlx::query_as("SELECT id, phone, bsuid FROM identities WHERE channel=$1 AND (phone=ANY($2) OR bsuid=ANY($3))")
+            .bind(&app.channel).bind(&phones).bind(&bsuids).fetch_all(&mut *tx).await?
+    };
+    let by_phone: HashMap<_, _> = identities
+        .iter()
+        .filter_map(|(id, phone, _)| Some((phone.as_deref()?, *id)))
+        .collect();
+    let by_bsuid: HashMap<_, _> = identities
+        .iter()
+        .filter_map(|(id, _, bsuid)| Some((bsuid.as_deref()?, *id)))
+        .collect();
+    let known = |message: &bridge_whatsapp::Inbound| match (
+        message.bsuid.as_deref(),
+        message.phone.as_deref(),
+    ) {
+        (Some(bsuid), _) => by_bsuid.get(bsuid).copied(),
+        (None, Some(phone)) => by_phone.get(phone).copied(),
+        _ => None,
+    };
+    // If any alias needs an update, resolve the whole batch in event order. A
+    // phone can be reassigned while processing a conflicting business-scoped ID.
+    let read_only_aliases = events.iter().all(|event| match event {
+        Event::Message(message) => known(message).is_some(),
+        Event::Status(_) => true,
+    });
+    let mut jobs = Vec::with_capacity(events.len());
     let mut inbound = 0;
     let mut statuses = 0;
     for event in events {
         match event {
             Event::Message(m) => {
                 let dedupe = format!("in:{}:{}", app.channel, m.provider_id);
-                if sqlx::query_scalar::<_, bool>(
-                    "SELECT EXISTS(SELECT 1 FROM jobs WHERE dedupe=$1)",
-                )
-                .bind(&dedupe)
-                .fetch_one(&mut *tx)
-                .await?
-                {
+                if !seen.insert(dedupe.clone()) {
                     continue;
                 }
-                let identity = store::resolve_identity(
-                    &mut tx,
-                    &app.channel,
-                    m.phone.as_deref(),
-                    m.bsuid.as_deref(),
-                )
-                .await?;
+                let identity = if read_only_aliases {
+                    known(&m).expect("batch aliases were checked")
+                } else {
+                    store::resolve_identity(
+                        &mut tx,
+                        &app.channel,
+                        m.phone.as_deref(),
+                        m.bsuid.as_deref(),
+                    )
+                    .await?
+                };
                 inbound += 1;
-                store::enqueue(
-                    &mut tx,
-                    "inbound",
-                    &identity.to_string(),
-                    None,
-                    Some(&dedupe),
-                    json!({"identity":identity,"message":m}),
-                )
-                .await?;
+                jobs.push(json!({"kind":"inbound","lane":identity,"dedupe":dedupe,
+                    "payload":{"identity":identity,"message":m}}));
             }
             Event::Status(s) => {
                 statuses += 1;
                 let lane = format!("{}:{}", app.channel, s.provider_id);
                 let dedupe = format!("status:{lane}:{}", s.status);
-                store::enqueue(&mut tx, "status", &lane, None, Some(&dedupe), json!(s)).await?;
+                jobs.push(json!({"kind":"status","lane":lane,"dedupe":dedupe,"payload":s}));
             }
         }
+    }
+    if !jobs.is_empty() {
+        sqlx::query(
+            "INSERT INTO jobs(kind,lane,dedupe,payload)
+            SELECT value->>'kind',value->>'lane',value->>'dedupe',value->'payload'
+            FROM jsonb_array_elements($1) WITH ORDINALITY AS batch(value, position)
+            ORDER BY position ON CONFLICT(dedupe) DO NOTHING",
+        )
+        .bind(sqlx::types::Json(jobs))
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     if inbound > 1 {

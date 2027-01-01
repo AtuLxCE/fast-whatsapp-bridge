@@ -57,30 +57,14 @@ async fn run(app: App, kind: &'static str, mut stop: watch::Receiver<bool>) {
         let wake = app.wake.for_kind(kind).notified();
         tokio::pin!(wake);
         wake.as_mut().enable();
-        match store::claim(&app.db, kind).await {
-            Ok(Some(job)) => {
+        match process_one(&app, kind).await {
+            Ok(true) => {
                 delay = StdDuration::from_millis(2);
-                let result = match kind {
-                    "inbound" => routing::route(&app, &job).await,
-                    "callback" => callback(&app, &job).await,
-                    "send" => send(&app, &job).await,
-                    _ => status(&app, &job).await,
-                };
-                if result.is_err() {
-                    tracing::warn!(kind, job_id = job.id, "job processing failed");
-                    if kind != "send"
-                        && retry(&app, &job, "internal processing failure", 8)
-                            .await
-                            .is_err()
-                    {
-                        tracing::warn!(kind, job_id = job.id, "job retry scheduling failed");
-                    }
-                }
                 continue;
             }
-            Ok(None) => (),
+            Ok(false) => (),
             Err(_) => {
-                tracing::warn!(kind, "database queue claim failed");
+                tracing::warn!(kind, "queue operation failed");
                 delay = StdDuration::from_millis(500);
             }
         }
@@ -91,6 +75,27 @@ async fn run(app: App, kind: &'static str, mut stop: watch::Receiver<bool>) {
         }
         delay = (delay * 2).min(StdDuration::from_millis(100));
     }
+}
+
+async fn process_one(app: &App, kind: &str) -> anyhow::Result<bool> {
+    if kind == "inbound" {
+        return routing::route_next(app).await;
+    }
+    let Some(job) = store::claim(&app.db, kind).await? else {
+        return Ok(false);
+    };
+    let result = match kind {
+        "callback" => callback(app, &job).await,
+        "send" => send(app, &job).await,
+        _ => status(app, &job).await,
+    };
+    if result.is_err() {
+        tracing::warn!(kind, job_id = job.id, "job processing failed");
+        if kind != "send" {
+            retry(app, &job, "internal processing failure", 8).await?;
+        }
+    }
+    Ok(true)
 }
 
 async fn retry(app: &App, job: &Job, reason: &str, maximum: i32) -> anyhow::Result<()> {
@@ -209,24 +214,26 @@ async fn send(app: &App, job: &Job) -> anyhow::Result<()> {
             None,
         )
     };
+    if let SendResult::Accepted(provider_id) = &outcome {
+        let simulator_wire =
+            matches!(app.provider, Provider::Simulator).then_some(sqlx::types::Json(&data.wire));
+        sqlx::query("WITH finished AS (
+            UPDATE jobs SET state='done',lease_until=NULL,last_error=NULL,completed_at=now(),payload='{}'::jsonb
+            WHERE id=$1 AND attempts=$2 AND state='pending' AND lease_until>now() RETURNING id
+        ) UPDATE messages SET provider_id=COALESCE(provider_id,$4),
+            status=CASE WHEN status IN('queued','unknown') THEN 'sent' ELSE status END,
+            simulator_wire=COALESCE($5,simulator_wire)
+            WHERE id=$3 AND EXISTS(SELECT 1 FROM finished)")
+            .bind(job.id).bind(job.attempts).bind(data.id).bind(provider_id).bind(simulator_wire)
+            .execute(&app.db).await?;
+        return Ok(());
+    }
     let mut tx = app.db.begin().await?;
     if !store::owns(&mut tx, job).await? {
         return Ok(());
     }
     match outcome {
-        SendResult::Accepted(provider_id) => {
-            sqlx::query("UPDATE messages SET provider_id=COALESCE(provider_id,$2),
-                status=CASE WHEN status IN('queued','unknown') THEN 'sent' ELSE status END WHERE id=$1")
-                .bind(data.id).bind(provider_id).execute(&mut *tx).await?;
-            store::finish(&mut tx, job, "done", None).await?;
-            if matches!(app.provider, Provider::Simulator) {
-                sqlx::query("UPDATE messages SET simulator_wire=$2 WHERE id=$1")
-                    .bind(data.id)
-                    .bind(sqlx::types::Json(data.wire))
-                    .execute(&mut *tx)
-                    .await?;
-            }
-        }
+        SendResult::Accepted(_) => unreachable!("accepted send handled above"),
         SendResult::Retry => {
             if !store::retry(&mut tx, job, "provider temporarily unavailable", 8).await? {
                 mark(&mut tx, data.id, "failed").await?;

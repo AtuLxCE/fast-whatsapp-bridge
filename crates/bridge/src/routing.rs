@@ -4,13 +4,19 @@ use bridge_store::{self as store, Job, Membership, NewMessage, Session};
 use bridge_whatsapp::Inbound;
 use chrono::{Duration, Utc};
 use serde::Deserialize;
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
 struct Payload {
     identity: Uuid,
     message: Inbound,
+}
+
+enum Routed {
+    None,
+    Reply,
+    Callback,
 }
 
 pub async fn lock_identity(tx: &mut PgConnection, identity: Uuid) -> Result<(), sqlx::Error> {
@@ -21,17 +27,48 @@ pub async fn lock_identity(tx: &mut PgConnection, identity: Uuid) -> Result<(), 
     Ok(())
 }
 
-pub async fn route(app: &App, job: &Job) -> anyhow::Result<()> {
-    let payload: Payload = serde_json::from_value(job.payload.clone())?;
+pub async fn route_next(app: &App) -> anyhow::Result<bool> {
     let mut tx = app.db.begin().await?;
-    if !store::owns(&mut tx, job).await? {
-        return Ok(());
+    let Some(job) = store::lock_inbound(&mut tx).await? else {
+        tx.rollback().await?;
+        return Ok(false);
+    };
+    // Roll back one job's domain changes before scheduling its retry. The
+    // outer transaction keeps the queue row locked throughout.
+    let mut attempt = tx.begin().await?;
+    let routed = match route(app, &mut attempt, &job).await {
+        Ok(routed) => {
+            attempt.commit().await?;
+            routed
+        }
+        Err(_) => {
+            tracing::warn!(job_id = job.id, "inbound job processing failed");
+            attempt.rollback().await?;
+            store::record_inbound_failure(&mut tx, &job).await?;
+            tx.commit().await?;
+            return Ok(true);
+        }
+    };
+    store::finish(&mut tx, &job, "done", None).await?;
+    tx.commit().await?;
+    if let Ok(elapsed) = (Utc::now() - job.accepted_at).to_std() {
+        app.metrics.routing.observe(elapsed);
     }
+    match routed {
+        Routed::Reply => app.wake.send.notify_one(),
+        Routed::Callback => app.wake.callback.notify_one(),
+        Routed::None => (),
+    }
+    Ok(true)
+}
+
+async fn route(app: &App, tx: &mut PgConnection, job: &Job) -> anyhow::Result<Routed> {
+    let payload: Payload = serde_json::from_value(job.payload.clone())?;
     let now = Utc::now();
     if payload.message.at <= now + Duration::minutes(5)
         && payload.message.at > now - Duration::hours(24)
     {
-        lock_identity(&mut tx, payload.identity).await?;
+        lock_identity(tx, payload.identity).await?;
         let at = payload
             .message
             .at
@@ -48,20 +85,13 @@ pub async fn route(app: &App, job: &Job) -> anyhow::Result<()> {
         .execute(&mut *tx)
         .await?;
         if applied.rows_affected() != 0 {
-            handle(app, &mut tx, payload).await?;
+            return handle(app, tx, payload).await;
         }
     }
-    store::finish(&mut tx, job, "done", None).await?;
-    tx.commit().await?;
-    if let Ok(elapsed) = (Utc::now() - job.accepted_at).to_std() {
-        app.metrics.routing.observe(elapsed);
-    }
-    app.wake.send.notify_one();
-    app.wake.callback.notify_one();
-    Ok(())
+    Ok(Routed::None)
 }
 
-async fn handle(app: &App, tx: &mut PgConnection, payload: Payload) -> anyhow::Result<()> {
+async fn handle(app: &App, tx: &mut PgConnection, payload: Payload) -> anyhow::Result<Routed> {
     let identity = payload.identity;
     let message = payload.message;
     if let Incoming::Text { text } = &message.message {
@@ -159,7 +189,7 @@ async fn forward(
     at: chrono::DateTime<Utc>,
     incoming: Incoming,
     owner: Option<Uuid>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Routed> {
     let membership: Option<(Uuid, Uuid, String)> = sqlx::query_as(
         "SELECT t.app_id,t.id,m.user_id FROM memberships m JOIN tenants t ON t.id=m.tenant_id
         WHERE m.id=$1 AND m.identity_id=$2 AND m.active",
@@ -193,7 +223,7 @@ async fn forward(
         serde_json::to_value(event)?,
     )
     .await?;
-    Ok(())
+    Ok(Routed::Callback)
 }
 
 async fn join(
@@ -202,7 +232,7 @@ async fn join(
     identity: Uuid,
     message: &Inbound,
     code: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Routed> {
     let candidate: Option<(Uuid, Uuid, String, String, Option<Uuid>)> = sqlx::query_as(
         "SELECT id,tenant_id,user_id,expected_phone,pending_identity FROM invitations
         WHERE token_hash=$1 AND expires_at>now() AND redeemed_at IS NULL FOR UPDATE",
@@ -262,7 +292,7 @@ async fn select_workspace(
     identity: Uuid,
     session: Session,
     choice: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Routed> {
     let memberships = store::memberships(tx, identity).await?;
     if let Some(page) = choice
         .strip_prefix("page:")
@@ -308,7 +338,7 @@ async fn menu(
     conversation: Uuid,
     items: &[Membership],
     page: usize,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Routed> {
     if items.is_empty() {
         return no_session(app, tx, identity).await;
     }
@@ -346,7 +376,7 @@ async fn menu(
     .await
 }
 
-async fn stale(app: &App, tx: &mut PgConnection, identity: Uuid) -> anyhow::Result<()> {
+async fn stale(app: &App, tx: &mut PgConnection, identity: Uuid) -> anyhow::Result<Routed> {
     say(
         app,
         tx,
@@ -357,11 +387,15 @@ async fn stale(app: &App, tx: &mut PgConnection, identity: Uuid) -> anyhow::Resu
     .await
 }
 
-async fn no_session(app: &App, tx: &mut PgConnection, identity: Uuid) -> anyhow::Result<()> {
+async fn no_session(app: &App, tx: &mut PgConnection, identity: Uuid) -> anyhow::Result<Routed> {
     say(app,tx,identity,None,Outgoing::text("Use /switch to choose a workspace. If you have no access, ask your administrator for an invitation.")).await
 }
 
-async fn invalid_invite(app: &App, tx: &mut PgConnection, identity: Uuid) -> anyhow::Result<()> {
+async fn invalid_invite(
+    app: &App,
+    tx: &mut PgConnection,
+    identity: Uuid,
+) -> anyhow::Result<Routed> {
     say(
         app,
         tx,
@@ -380,7 +414,7 @@ async fn say(
     identity: Uuid,
     conversation: Option<Uuid>,
     body: Outgoing,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Routed> {
     anyhow::ensure!(body.validate().is_ok(), "invalid bridge reply");
     store::create_message(
         tx,
@@ -394,5 +428,5 @@ async fn say(
         },
     )
     .await?;
-    Ok(())
+    Ok(Routed::Reply)
 }
