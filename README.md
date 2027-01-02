@@ -4,18 +4,19 @@ One WhatsApp business number can route staff messages to multiple applications a
 
 ## Performance
 
-At **20,000 offered events/s**, Fast WhatsApp Bridge durably acknowledged all **160,000 events in about eight seconds in both runs**. Waxum v0.20.0 delivered more callbacks in one of those runs and fewer in the other. Waxum had lower callback p95 in every trial on the same four logical CPUs.
+At **20,000 offered events/s**, Fast WhatsApp Bridge durably acknowledged all **160,000 events in about eight seconds** and delivered **66,449 signed callbacks** within 18 seconds. Waxum v0.20.0 delivered **64,524** in that trial and finished ahead in the repeat. Waxum had lower callback p95 in every trial.
 
-| Offered events/s | Bridge callbacks by 18 s | Waxum callbacks by 18 s | Bridge callback p95 | Waxum callback p95 |
-| --- | ---: | ---: | ---: | ---: |
-| 1,000 | 8,000/8,000 | 8,000/8,000 | 15 ms | 1 ms |
-| 5,000 | 25,710/40,000 | 40,000/40,000 | 12,835 ms | 1 ms |
-| 10,000 | 38,791/80,000 | 80,000/80,000 | 13,307 ms | 2 ms |
-| 15,000 | 52,572/120,000 | 66,559/120,000 | 13,822 ms | 4,604 ms |
-| 20,000 | 50,795/160,000 | 19,612/160,000 | 15,035 ms | 2,584 ms |
-| 20,000 (repeat) | 26,414/160,000 | 59,673/160,000 | 15,849 ms | 3,849 ms |
+The table counts distinct callbacks received within 18 seconds on the same four logical CPUs.
 
-Each trial schedules eight seconds of synthetic Meta Cloud API traffic. Both products send signed callbacks to the same receiver. Callback p95 covers events received by the 18-second cutoff and includes any delay before request dispatch. [Methodology, raw results and reproduction](benchmarks/head-to-head/README.md#matched-signed-application-callbacks)
+| Offered events/s | Previous bridge | Updated bridge | Waxum v0.20.0 |
+| --- | ---: | ---: | ---: |
+| 1,000 | 8,000 | 8,000 | 8,000 |
+| 5,000 | 38,017 | 40,000 | 40,000 |
+| 15,000 | 57,889 | 52,568 | 88,094 |
+| 20,000 | 57,271 | 66,449 | 64,524 |
+| 20,000 (repeat) | — | 49,568 | 58,046 |
+
+At 5,000 offered events/s, the update delivered all 40,000 callbacks and reduced measured callback p95 from 10.26 s to 3.66 s. Both bridges used the same signature-verifying receiver. [Callback latency, raw results and reproduction](benchmarks/head-to-head/README.md#isolated-callback-trials)
 
 ## Run locally
 

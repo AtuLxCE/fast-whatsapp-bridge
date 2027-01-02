@@ -1,6 +1,36 @@
 # Cloud API webhook comparison
 
+## Isolated callback trials
+
+Each candidate receives signed Meta-format webhooks and sends signed application callbacks to the same verifier. The generator schedules eight seconds of traffic in batches of ten, with up to 32 requests in flight. The receiver counts distinct callbacks received within 18 seconds of the first scheduled request. Callback p95 measures scheduled request time through verified receipt for callbacks that arrive by that deadline.
+
+The generator, bridge under test, callback receiver and PostgreSQL 16.13 share four logical CPUs of an AMD Ryzen 9 7900X. PostgreSQL uses synchronous commits and fsync. Each Waxum case starts with a fresh process and database. Each Fast WhatsApp Bridge case starts with fresh synthetic queue data, current planner statistics and 1,000 authorized sender conversations.
+
+The previous bridge build uses commit [`2686aa3`](https://github.com/AtuLxCE/fast-whatsapp-bridge/tree/2686aa36f753bdce64f11629ac4a71fccd717fe5). The updated build uses commit [`2f0d438`](https://github.com/AtuLxCE/fast-whatsapp-bridge/tree/2f0d438f437450fdd48eb4fa6279f09f6e9c02ea). The Waxum binary comes from the pinned [v0.20.0 release](https://github.com/imtaqin/waxum/releases/tag/v0.20.0).
+
+Waxum hands ready HTTP callbacks to independent async tasks. Fast WhatsApp Bridge uses the same dispatch pattern after a database commit. It records completed callbacks and leases the next batch in one database round trip, uses lane-head indexes for claims, and promotes up to 32 accepted webhook batches per transaction on the known-sender path. [Waxum callback fan-out](https://github.com/imtaqin/waxum/blob/b0d92fabf1cf64119609478d4765da452cd7b4a9/src/state.rs#L1469)
+
+Callback p95 covers the callbacks received inside the observation window. [Callback counts](../../README.md#performance)
+
+| Offered events/s | Previous bridge p95 | Updated bridge p95 | Waxum p95 |
+| --- | ---: | ---: | ---: |
+| 1,000 | 18 ms | 11 ms | 2 ms |
+| 5,000 | 10,260 ms | 3,657 ms | 1 ms |
+| 15,000 | 13,878 ms | 12,408 ms | 2,905 ms |
+| 20,000 | 14,290 ms | 14,171 ms | 3,778 ms |
+| 20,000 (repeat) | — | 14,772 ms | 3,858 ms |
+
+The raw logs record how many events the generator attempted, how many requests each bridge acknowledged, and how many callbacks arrived by the cutoff. [Previous bridge baseline](callbacks-isolated-baseline.ndjson) · [Isolated sweep](callbacks-isolated.ndjson) · [20,000 events/s repeat](callbacks-isolated-repeat.ndjson)
+
+```sh
+npm ci
+BENCH_CALLBACK_RATES="15000 20000 1000 5000" bash benchmarks/head-to-head/run.sh --callbacks > callbacks.ndjson
+BENCH_CALLBACK_RATES=20000 bash benchmarks/head-to-head/run.sh --callbacks > repeat.ndjson
+```
+
 ## Matched signed application callbacks
+
+These archived runs reused the Waxum process across rates. A later run in the same sweep could inherit retry work or circuit-breaker state from an earlier case. The isolated trials above supersede this sweep for evaluating overload.
 
 Both bridges receive signed Meta-format text events over local HTTP and deliver a signed HTTP callback per event to the same receiver. The receiver verifies each signature and counts unique synthetic event IDs. Fast WhatsApp Bridge routes through one application with 1,000 pre-linked staff conversations. Waxum uses one Cloud API session and its HTTP webhook target. Each trial schedules eight seconds of events in batches of ten with 32 concurrent inbound requests. The generator stops attempting new requests at 18 seconds. The receiver counts actual arrivals by that deadline, and p95 measures scheduled event time to receipt for callbacks that arrived by then. This test uses synthetic messages and a healthy callback receiver.
 
@@ -12,7 +42,7 @@ Waxum verifies and normalizes the inbound webhook, then launches HTTP fan-out in
 
 Fast WhatsApp Bridge commits receipt before acknowledgment, routes messages through per-conversation queues and persists callback jobs. The dispatcher leases and completes those jobs in batches with bounded concurrency. PostgreSQL JIT is disabled on bridge connections. In one deep-queue query plan, the indexed callback selection took under 1 ms and JIT compilation took approximately 27 ms. The dispatcher walks ready lane heads, looks up each job by primary key, and bounds the lease update. Other workers constrain both sides of their queue joins by job kind so that idle workers avoid scanning the callback backlog.
 
-At 1,000 offered events/s, the baseline bridge acknowledged all 8,000 events and delivered 39 callbacks by the deadline. The optimized bridge delivered all 8,000. At 20,000 offered events/s, the optimized bridge acknowledged all 160,000 events in 8.003 seconds. Waxum acknowledged 159,700 events in 14.867 seconds. On the repeat, the bridge acknowledged all 160,000 in 8.000 seconds and Waxum acknowledged 69,170 by the cutoff. The first run favored the bridge on callbacks delivered by the deadline, and the repeat favored Waxum. [Baseline results](callbacks-baseline.ndjson) · [Full sweep](callbacks.ndjson) · [20,000 events/s repeat](callbacks-20000-repeat.ndjson) · [Callback comparison table](../../README.md#performance)
+At 1,000 offered events/s, the baseline bridge acknowledged all 8,000 events and delivered 39 callbacks by the deadline. The optimized bridge delivered all 8,000. At 20,000 offered events/s, the optimized bridge acknowledged all 160,000 events in 8.003 seconds. Waxum acknowledged 159,700 events in 14.867 seconds. On the repeat, the bridge acknowledged all 160,000 in 8.000 seconds and Waxum acknowledged 69,170 by the cutoff. The first run favored the bridge on callbacks delivered by the deadline, and the repeat favored Waxum. [Baseline results](callbacks-baseline.ndjson) · [Full sweep](callbacks.ndjson) · [20,000 events/s repeat](callbacks-20000-repeat.ndjson) · [Earlier comparison table](https://github.com/AtuLxCE/fast-whatsapp-bridge/blob/718ed37/README.md#performance)
 
 ```sh
 npm ci
