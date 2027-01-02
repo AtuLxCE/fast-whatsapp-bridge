@@ -19,7 +19,7 @@ npm ci
 bash benchmarks/head-to-head/run.sh --callbacks > callbacks.ndjson
 ```
 
-Use `BENCH_CALLBACK_RATES="1000 5000"` to select rates. The runner pins both products and the receiver to logical CPUs 0–3. It clears synthetic bridge data and refreshes PostgreSQL planner statistics between cases.
+Use `BENCH_CALLBACK_RATES="1000 5000"` to select rates. The runner pins both products and the receiver to logical CPUs 0–3. It clears synthetic bridge data and refreshes PostgreSQL planner statistics between cases. The current runner also starts Waxum with a fresh database and process for each rate. Earlier matched sweeps reused the Waxum process within a sweep, allowing pending retries and circuit-breaker state to carry over.
 
 ## Historical durable inbox vs Waxum
 

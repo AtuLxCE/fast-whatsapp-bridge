@@ -40,6 +40,17 @@ start_bridge() {
   await_http http://127.0.0.1:8127/ready
 }
 
+start_waxum() {
+  local database=$1
+  docker run -d --name "$project-waxum" --network "$network" --cpuset-cpus 0-3 \
+    -p 127.0.0.1:8130:3451 -v "$temp_dir/waxum:/opt/waxum:ro" \
+    -e SUPERADMIN_TOKEN=local-benchmark-admin -e JWT_SECRET=local-benchmark-jwt-secret \
+    -e "DATABASE_URL=postgres://bridge:local-dev@db:5432/$database" -e WHATSAPP_STORAGE_PATH=/tmp/waxum-sessions \
+    -e WAXUM_PRIVATE_WEBHOOK_CIDRS="$WAXUM_CALLBACK_HOST/32" -e RUST_LOG=warn \
+    ubuntu:26.04 /opt/waxum >&2
+  await_http http://127.0.0.1:8130/health
+}
+
 run_case() {
   local target=$1 rate=$2 seconds=$3 run_id
   run_id="measure-$rate-$seconds-$(date +%s)"
@@ -102,16 +113,10 @@ docker run -d --name "$project-sink" --network "$network" --cpuset-cpus 0-3 \
 WAXUM_CALLBACK_HOST=$(docker inspect "$project-sink" --format "{{(index .NetworkSettings.Networks \"$network\").IPAddress}}")
 export WAXUM_CALLBACK_HOST
 
-docker run -d --name "$project-waxum" --network "$network" --cpuset-cpus 0-3 \
-  -p 127.0.0.1:8130:3451 -v "$temp_dir/waxum:/opt/waxum:ro" \
-  -e SUPERADMIN_TOKEN=local-benchmark-admin -e JWT_SECRET=local-benchmark-jwt-secret \
-  -e DATABASE_URL=postgres://bridge:local-dev@db:5432/waxum -e WHATSAPP_STORAGE_PATH=/tmp/waxum-sessions \
-  -e WAXUM_PRIVATE_WEBHOOK_CIDRS="$WAXUM_CALLBACK_HOST/32" -e RUST_LOG=warn \
-  ubuntu:26.04 /opt/waxum >&2
+if [[ "${1:-}" != "--callbacks" ]]; then start_waxum waxum; fi
 
 await_http http://127.0.0.1:8127/ready
 await_http http://127.0.0.1:8129/health
-await_http http://127.0.0.1:8130/health
 await_http http://127.0.0.1:8131/counts
 
 if [[ "${1:-}" == "--smoke" ]]; then
@@ -123,15 +128,22 @@ if [[ "${1:-}" == "--callbacks" ]]; then
   "${compose[@]}" exec -T -e APP_API_KEY=local-benchmark-api-key-1234 \
     -e APP_CALLBACK_SECRET="$BENCH_CALLBACK_SECRET" bridge whatsapp-bridge app ensure \
     benchmark "http://$WAXUM_CALLBACK_HOST:8131/events" >&2
+  sequence=0
   for rate in ${BENCH_CALLBACK_RATES:-1000 5000 10000 15000 20000}; do
     reset_bridge
     "${compose[@]}" exec -T db psql -U bridge -d bridge -v ON_ERROR_STOP=1 >&2 < benchmarks/head-to-head/callback-fixture.sql
     "${compose[@]}" exec -T db psql -U bridge -d bridge -v ON_ERROR_STOP=1 -c "ANALYZE" >&2
-    docker pause "$project-waxum" >&2
     run_case bridge "$rate" 8
     "${compose[@]}" stop bridge >&2
-    docker unpause "$project-waxum" >&2
-    if [[ -z "${BENCH_SKIP_WAXUM:-}" ]]; then run_case waxum "$rate" 8; fi
+    if [[ -z "${BENCH_SKIP_WAXUM:-}" ]]; then
+      # Isolate retries and the callback circuit breaker from earlier rates.
+      sequence=$((sequence + 1))
+      waxum_db="waxum_callback_$sequence"
+      "${compose[@]}" exec -T db createdb -U bridge "$waxum_db"
+      start_waxum "$waxum_db"
+      run_case waxum "$rate" 8
+      docker rm -f "$project-waxum" >&2
+    fi
   done
   exit
 fi

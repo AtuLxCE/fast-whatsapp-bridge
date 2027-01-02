@@ -21,46 +21,40 @@ pub async fn run(app: App, mut stop: watch::Receiver<bool>) {
                 finished.push(outcome);
             }
         }
-        if !finished.is_empty() {
-            if store::finish(&app.db, &finished).await.is_err() {
-                tracing::warn!(
-                    "callback completion could not be recorded; leases can be reclaimed"
-                );
-            }
-            finished.clear();
-            delay = Duration::from_millis(2);
-        }
-
-        if *stop.borrow() {
-            if let Some(Ok(outcome)) = requests.join_next().await {
-                finished.push(outcome);
-                continue;
-            }
-            if requests.is_empty() {
-                break;
-            }
-            continue;
-        }
-        if requests.len() < CAPACITY {
-            match store::claim(
-                &app.db,
-                (CAPACITY - requests.len()) as i64,
-                app.callback_per_app,
-            )
-            .await
+        let stopping = *stop.borrow();
+        let available = if stopping {
+            0
+        } else {
+            CAPACITY - requests.len()
+        };
+        if available > 0 || !finished.is_empty() {
+            match store::dispatch(&app.db, &finished, available as i64, app.callback_per_app).await
             {
-                Ok(jobs) if !jobs.is_empty() => {
+                Ok(jobs) => {
+                    if !jobs.is_empty() || !finished.is_empty() {
+                        delay = Duration::from_millis(2);
+                    }
                     for job in jobs {
                         requests.spawn(deliver(app.clone(), job));
                     }
-                    delay = Duration::from_millis(2);
                 }
-                Ok(_) => (),
-                Err(_) => {
-                    tracing::warn!("callback batch claim failed");
+                Err(error) => {
+                    tracing::warn!(
+                        db_code=?error.as_database_error().and_then(|e| e.code()),
+                        "callback batch could not be dispatched; leases can be reclaimed"
+                    );
                     delay = Duration::from_millis(100);
                 }
             }
+            finished.clear();
+        }
+        if stopping {
+            match requests.join_next().await {
+                Some(Ok(outcome)) => finished.push(outcome),
+                Some(Err(_)) => (),
+                None => break,
+            }
+            continue;
         }
         tokio::select! {
             _ = stop.changed() => (),
@@ -89,10 +83,7 @@ async fn deliver(app: App, job: Callback) -> Completion {
         result.error = Some("invalid callback URL");
         return result;
     };
-    let Ok(bytes) = serde_json::to_vec(&job.payload) else {
-        result.error = Some("invalid callback body");
-        return result;
-    };
+    let bytes = job.payload.into_bytes();
     let timestamp = Utc::now().timestamp().to_string();
     let signature = sign(&job.callback_secret, &[timestamp.as_bytes(), b".", &bytes]);
     match app

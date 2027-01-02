@@ -206,10 +206,14 @@ pub async fn record_inbound_failure(tx: &mut PgConnection, job: &Job) -> Result<
 pub async fn claim(db: &Db, kind: &str) -> Result<Option<Job>, Error> {
     sqlx::query_as(
         "WITH candidate AS (
-        SELECT j.id FROM outbound_lane_heads h JOIN jobs j ON j.id=h.job_id
-        WHERE h.kind=$1 AND j.kind=$1 AND h.ready_at<=now() AND j.state='pending' AND j.ready_at<=now()
-        AND (j.lease_until IS NULL OR (j.kind<>'send' AND j.lease_until<=now()))
-        ORDER BY h.ready_at,h.job_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED
+        SELECT h.job_id AS id FROM outbound_lane_heads h
+        CROSS JOIN LATERAL (
+            SELECT state,ready_at,lease_until FROM jobs WHERE id=h.job_id
+            LIMIT 1 FOR UPDATE SKIP LOCKED
+        ) j
+        WHERE h.kind=$1 AND h.ready_at<=now() AND j.state='pending' AND j.ready_at<=now()
+        AND (j.lease_until IS NULL OR ($1<>'send' AND j.lease_until<=now()))
+        ORDER BY h.ready_at,h.job_id LIMIT 1
     ) UPDATE jobs SET lease_until=now()+interval '30 seconds', attempts=attempts+1
       FROM candidate WHERE jobs.id=candidate.id
       RETURNING jobs.id,jobs.app_id,jobs.payload,jobs.attempts,jobs.accepted_at",

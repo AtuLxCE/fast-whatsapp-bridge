@@ -56,7 +56,7 @@ pub async fn route_next(app: &App) -> anyhow::Result<bool> {
                     app.wake.send.notify_waiters();
                 }
                 if result.callbacks {
-                    app.wake.callback.notify_waiters();
+                    app.wake.callback.notify_one();
                 }
                 return Ok(true);
             }
