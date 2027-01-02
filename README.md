@@ -4,16 +4,18 @@ One WhatsApp business number can route staff messages to multiple applications a
 
 ## Performance
 
-At **15,000 offered events/s**, Fast WhatsApp Bridge acknowledged **14,980 events/s** and Waxum acknowledged **2,315 events/s**, a **6.5× advantage** on the same four logical CPUs. At 1,000 events/s, Waxum had lower p95 acknowledgment latency (1.06 ms versus 1.35 ms). The bridge commits incoming webhooks before acknowledging them.
+At **20,000 offered events/s**, Fast WhatsApp Bridge durably acknowledged all **160,000 events in about eight seconds in both runs**. Waxum v0.20.0 delivered more callbacks in one of those runs and fewer in the other. Waxum had lower callback p95 in every trial on the same four logical CPUs.
 
-| Offered events/s | Bridge ack p95 | Waxum ack p95 | Bridge routed by 18 s | Waxum callbacks by 18 s |
+| Offered events/s | Bridge callbacks by 18 s | Waxum callbacks by 18 s | Bridge callback p95 | Waxum callback p95 |
 | --- | ---: | ---: | ---: | ---: |
-| 1,000 | 1.35 ms | 1.06 ms | 8,000 | 8,000 |
-| 5,000 | 11.66 ms | 0.86 ms | 36,460 | 40,000 |
-| 10,000 | 8.72 ms | 1.76 ms | 80,000 | 80,000 |
-| 15,000 | 19.18 ms | 340.43 ms | 89,540 | 71,916 |
+| 1,000 | 8,000/8,000 | 8,000/8,000 | 15 ms | 1 ms |
+| 5,000 | 25,710/40,000 | 40,000/40,000 | 12,835 ms | 1 ms |
+| 10,000 | 38,791/80,000 | 80,000/80,000 | 13,307 ms | 2 ms |
+| 15,000 | 52,572/120,000 | 66,559/120,000 | 13,822 ms | 4,604 ms |
+| 20,000 | 50,795/160,000 | 19,612/160,000 | 15,035 ms | 2,584 ms |
+| 20,000 (repeat) | 26,414/160,000 | 59,673/160,000 | 15,849 ms | 3,849 ms |
 
-Each trial offers eight seconds of signed webhooks. Verified counts track completed routing of simulated replies for this bridge and arrival at a local HTTP callback for Waxum. [Raw results, measurement limits and reproduction](benchmarks/head-to-head/README.md#durable-inbox-vs-waxum)
+Each trial schedules eight seconds of synthetic Meta Cloud API traffic. Both products send signed callbacks to the same receiver. Callback p95 covers events received by the 18-second cutoff and includes any delay before request dispatch. [Methodology, raw results and reproduction](benchmarks/head-to-head/README.md#matched-signed-application-callbacks)
 
 ## Run locally
 
